@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from typing import Callable, Awaitable
 
 from pyrogram import Client, filters
@@ -10,6 +11,8 @@ from pyrogram.raw.types import UpdateMessageReactions, PeerChannel, PeerChat, Re
 from ..bridge.formatting import MIRROR_MARKER, tg_entities_to_internal
 from ..bridge.mirror_tracker import MirrorTracker
 from ..config import ConfigLookup
+from ..bridge_state import BridgeState
+from ..message_store import MessageStore
 from ..dedup import SeenIds
 from ..types import AppConfig, BridgeEvent, MediaInfo, UserMapping
 
@@ -36,6 +39,8 @@ class TelegramListener:
         user: UserMapping,
         bot_user_id: int | None = None,
         remap_bot_msg: Callable[[int, int], None] | None = None,
+        message_store: MessageStore | None = None,
+        bridge_state: BridgeState | None = None,
     ):
         self.config = config
         self.lookup = lookup
@@ -45,6 +50,9 @@ class TelegramListener:
         self.user = user
         self._bot_user_id: int | None = bot_user_id
         self._remap_bot_msg = remap_bot_msg
+        self._store = message_store
+        self._state = bridge_state
+        self._history_task: asyncio.Task | None = None
         # Duplicate suppression: Telegram redelivers unacknowledged updates
         # when the connection degrades and Pyrogram dispatches every copy,
         # which used to mirror one TG message to MAX several times.
@@ -71,6 +79,7 @@ class TelegramListener:
         self._bridge_tg_user_ids: frozenset[int] = frozenset(bridge_ids)
 
     async def start(self) -> int:
+        started_at = time.time()
         chat_ids = self.lookup.get_tg_chat_ids_for_user(self.user.telegram_user_id)
         chat_filter = filters.chat(chat_ids)
 
@@ -87,11 +96,72 @@ class TelegramListener:
         self.client.add_handler(RawUpdateHandler(self._handle_raw_update), group=-1)
 
         me = await self.client.get_me()
+        if chat_ids and self._store is not None:
+            self._history_task = asyncio.create_task(self._watch_history(chat_ids, started_at))
         log.info("Started for %s as @%s (ID: %d)", self.user.name, me.username, me.id)
         return me.id
 
     async def stop(self):
-        pass  # client lifecycle is owned by TelegramClientPool
+        if self._history_task:
+            self._history_task.cancel()
+            await asyncio.gather(self._history_task, return_exceptions=True)
+
+    async def _watch_history(self, chat_ids: list[int], started_at: float):
+        from pyrogram.errors import FloodWait
+
+        cursors: dict[int, int] = {}
+        interval = 30
+        while True:
+            await asyncio.sleep(interval)
+            interval = 30
+            for chat_id in chat_ids:
+                try:
+                    newest = await self._check_history(chat_id, cursors.get(chat_id, 0), started_at)
+                    if chat_id not in cursors:
+                        log.info("Telegram history check ready: chat=%s latest_id=%s", chat_id, newest)
+                    cursors[chat_id] = newest
+                except FloodWait as exc:
+                    interval = max(interval, exc.value)
+                    break
+                except Exception as exc:
+                    log.warning("Telegram history check failed: chat=%s error=%s", chat_id, type(exc).__name__)
+
+    async def _check_history(self, chat_id: int, cursor: int, started_at: float) -> int:
+        """Recover new text absent from the live handler, oldest first."""
+        entry = self.lookup.get_primary_by_tg(chat_id)
+        cutoff = max(started_at, time.time() - MessageStore.TTL_SECONDS)
+        pending = []
+        newest = cursor
+        offset = 0
+        while True:
+            page = [msg async for msg in self.client.get_chat_history(chat_id, limit=20, offset_id=offset)]
+            if not page:
+                break
+            newest = max(newest, page[0].id)
+            for msg in page:
+                if msg.id <= cursor or msg.date.timestamp() < cutoff:
+                    break
+                if msg.text and not msg.text.startswith(MIRROR_MARKER):
+                    pending.append(msg)
+            if page[-1].id <= cursor or page[-1].date.timestamp() < cutoff or len(page) < 20:
+                break
+            offset = page[-1].id
+
+        for msg in reversed(pending):
+            if self._state and (not self._state.should_forward(entry.name)
+                                or msg.date.timestamp() <= self._state.last_resume(entry.name)):
+                continue
+            if ("msg", chat_id, msg.id) in self._seen:
+                continue
+            if msg.from_user and msg.from_user.id == self._bot_user_id:
+                continue
+            if self._store.get_max_msg_id(chat_id, msg.id, entry.max_chat_id):
+                continue
+            log.info("Recovering Telegram text from history: chat=%s id=%s", chat_id, msg.id)
+            await self._handle_message(self.client, msg)
+            if self._store.get_max_msg_id(chat_id, msg.id, entry.max_chat_id):
+                log.info("MAX confirmed recovered Telegram text: chat=%s id=%s", chat_id, msg.id)
+        return newest
 
     async def _handle_message(self, client: Client, message: Message):
         try:

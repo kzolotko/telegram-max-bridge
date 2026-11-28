@@ -238,7 +238,8 @@ async def main(is_restart: bool = False):
         client = tg_pool.get_client(user.telegram_user_id)
         listener = TelegramListener(config, lookup, mirror_tracker, bridge.handle_event,
                                     client, user, bot_user_id=bot_user_id,
-                                    remap_bot_msg=bridge.remap_bot_msg)
+                                    remap_bot_msg=bridge.remap_bot_msg,
+                                    message_store=message_store, bridge_state=bridge_state)
         await listener.start()
         tg_listeners.append(listener)
 

@@ -67,13 +67,14 @@ async def test_upload_uses_the_supplied_url_without_adding_auth_params(kind, que
     }]
 
 
-@pytest.mark.parametrize("kind", ["photo", "media_group"])
+@pytest.mark.parametrize("kind", ["text", "photo", "media_group"])
 @pytest.mark.parametrize("message_id", [None, "12345"])
 async def test_photo_forward_is_logged_only_after_max_confirms_send(caplog, kind, message_id):
     user = UserMapping("alice", 555, 777)
     entry = BridgeEntry("test", -1001, 2002, user)
     config = AppConfig(api_id=1, api_hash="h", users=[user], bridges=[entry])
     pool = AsyncMock(spec=MaxClientPool)
+    pool.send_text.return_value = message_id
     pool.send_photo.return_value = message_id
     pool.send_media_multi.return_value = message_id
     store = Mock()

@@ -49,3 +49,6 @@ class SeenIds:
 
     def __len__(self) -> int:
         return len(self._keys)
+
+    def __contains__(self, key: tuple) -> bool:
+        return key in self._keys

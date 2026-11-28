@@ -1,5 +1,6 @@
 """Shared mutable state for bridge pause/resume control."""
 
+import time
 
 class BridgeState:
     """Tracks global and per-bridge pause flags.
@@ -11,6 +12,8 @@ class BridgeState:
     def __init__(self):
         self._paused_global: bool = False
         self._paused_bridges: set[str] = set()
+        self._global_resumed_at = 0.0
+        self._bridge_resumed_at: dict[str, float] = {}
 
     @property
     def is_globally_paused(self) -> bool:
@@ -26,6 +29,11 @@ class BridgeState:
         self._paused_global = True
 
     def resume_global(self):
+        now = time.time()
+        if self._paused_global:
+            self._global_resumed_at = now
+        for name in self._paused_bridges:
+            self._bridge_resumed_at[name] = now
         self._paused_global = False
         self._paused_bridges.clear()
 
@@ -33,4 +41,9 @@ class BridgeState:
         self._paused_bridges.add(name)
 
     def resume_bridge(self, name: str):
+        if name in self._paused_bridges:
+            self._bridge_resumed_at[name] = time.time()
         self._paused_bridges.discard(name)
+
+    def last_resume(self, name: str) -> float:
+        return max(self._global_resumed_at, self._bridge_resumed_at.get(name, 0.0))

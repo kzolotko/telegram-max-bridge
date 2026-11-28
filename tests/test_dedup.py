@@ -6,6 +6,12 @@ the bridge mirrored all seven copies into MAX.
 """
 
 import pytest
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from src.bridge.formatting import MIRROR_MARKER
+from src.bridge_state import BridgeState
 
 from src.dedup import SeenIds
 from src.telegram.listener import TelegramListener
@@ -106,6 +112,43 @@ async def test_redelivered_message_forwarded_once():
 
     assert len(events) == 1
     assert events[0].text == "да мы наверное какую-нибудь пасту-пиццу будем"
+
+
+async def test_history_recovers_missing_text_once_across_pages():
+    events = []
+    listener = _make_listener(events)
+    now = datetime.now()
+    messages = [_FakeMessage(-1001, i, "same text") for i in range(1, 27)]
+    for msg in messages:
+        msg.date = now
+    messages[0].date = datetime.fromtimestamp(now.timestamp() - 60)
+    messages[1].text = MIRROR_MARKER + "mirror"
+    listener._bot_user_id = 777
+    messages[2].from_user = _FakeUser(777)
+    listener._store = Mock()
+    listener._store.get_max_msg_id.side_effect = lambda chat, mid, target: "ack" if mid == 4 else None
+    # Live notification before the poll, and a late notification after recovery.
+    await listener._handle_message(None, messages[4])
+
+    async def history(chat_id, limit, offset_id):
+        page = [m for m in reversed(messages) if not offset_id or m.id < offset_id]
+        for msg in page[:limit]:
+            yield msg
+
+    listener.client = SimpleNamespace(get_chat_history=history)
+    cursor = await listener._check_history(-1001, 0, now.timestamp() - 30)
+    await listener._handle_message(None, messages[5])
+    assert await listener._check_history(-1001, cursor, now.timestamp() - 30) == 26
+    assert [e.source_msg_id for e in events] == list(range(5, 27))
+
+    # A pause/resume entirely between two polls must not release paused texts.
+    listener._state = BridgeState()
+    listener._state.pause_bridge("children")
+    listener._state.resume_bridge("children")
+    events.clear()
+    listener._seen = SeenIds("test")
+    await listener._check_history(-1001, 0, now.timestamp() - 30)
+    assert not events
 
 
 async def test_distinct_messages_still_forwarded():

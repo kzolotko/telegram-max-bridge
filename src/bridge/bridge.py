@@ -166,7 +166,9 @@ class Bridge:
             max_msg_id = await self.max_pool.send_text(
                 max_user_id, max_chat_id, text, reply_to, elements=max_elements,
             )
-            if max_msg_id and event.source_msg_id is not None:
+            if not max_msg_id:
+                raise RuntimeError(f"MAX did not confirm delivery of Telegram text {event.source_msg_id}")
+            if event.source_msg_id is not None:
                 self.store.store(tg_chat_id, int(event.source_msg_id), max_chat_id, max_msg_id)
                 self.mirrors.mark_max(max_msg_id)
 
