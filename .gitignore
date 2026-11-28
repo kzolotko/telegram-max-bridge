@@ -4,6 +4,8 @@ __pycache__/
 .venv/
 venv/
 config/config.yaml
+config/config.yaml.lock
+config/config.yaml.bak
 config/credentials.yaml
 config/e2e_config.yaml
 sessions/

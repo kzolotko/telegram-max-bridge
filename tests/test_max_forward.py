@@ -20,7 +20,7 @@ ORIGIN = 225147687
 
 
 class _FakeMirrorTracker:
-    def is_max_mirror(self, msg_id):
+    def is_max_mirror(self, chat_id, msg_id):
         return False
 
 

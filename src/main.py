@@ -146,7 +146,7 @@ async def main(is_restart: bool = False):
     tg_ok_names = {u.name for u in tg_ok}
 
     log.info("Initializing MAX user accounts...")
-    max_pool = MaxClientPool(config)
+    max_pool = MaxClientPool(config, message_store.journal)
     max_ok = await max_pool.init(users)
     max_ok_names = {u.name for u in max_ok}
 
@@ -204,7 +204,7 @@ async def main(is_restart: bool = False):
             log.info("  Bot not in any configured groups — group forwarding via primary users")
 
     bridge = Bridge(lookup, message_store, tg_pool, max_pool, mirror_tracker, bridge_state,
-                    bot_client=bot_client, bot_groups=bot_groups)
+                    bot_client=bot_client, bot_groups=bot_groups, bot_user_id=bot_user_id)
 
     # Warm up Pyrogram peer cache for configured chats only.
     # Previously we iterated ALL dialogs (~20s); now we resolve only the
@@ -238,7 +238,6 @@ async def main(is_restart: bool = False):
         client = tg_pool.get_client(user.telegram_user_id)
         listener = TelegramListener(config, lookup, mirror_tracker, bridge.handle_event,
                                     client, user, bot_user_id=bot_user_id,
-                                    remap_bot_msg=bridge.remap_bot_msg,
                                     message_store=message_store, bridge_state=bridge_state)
         await listener.start()
         tg_listeners.append(listener)
@@ -247,14 +246,14 @@ async def main(is_restart: bool = False):
     dm_bridge = None
     if config.bot_bridge and bot_client:
         log.info("Initializing DM bridge...")
-        dm_store = DmStore(conn=message_store.connection)
+        dm_store = DmStore(conn=message_store.connection, bot_id=bot_user_id)
         dm_store.start()
 
         dm_bridge = DmBridge(
             bot_client=bot_client,
             max_pool=max_pool,
             mirror_tracker=mirror_tracker,
-            dm_store=dm_store,
+            dm_store=dm_store, journal=message_store.journal,
             users=users,
         )
         await dm_bridge.start()
@@ -263,19 +262,9 @@ async def main(is_restart: bool = False):
     max_listeners = []
     for user in users:
         # If DM bridge is enabled, attach the on_dm callback to every user's listener
-        on_dm = None
-        if dm_bridge:
-            async def _on_dm(sender_id, sender_name, chat_id, msg_id, text, **kwargs):
-                await dm_bridge.handle_incoming(
-                    sender_id=sender_id,
-                    sender_name=sender_name,
-                    chat_id=chat_id,
-                    msg_id=msg_id,
-                    text=text,
-                    **kwargs,
-                )
-            on_dm = _on_dm
-        listener = MaxListener(config, lookup, mirror_tracker, bridge.handle_event, user, on_dm=on_dm)
+        on_dm = dm_bridge.handle_incoming if dm_bridge else None
+        listener = MaxListener(config, lookup, mirror_tracker, bridge.handle_event, user,
+                               on_dm=on_dm, journal=message_store.journal)
         # start() swallows a failed connect (dead token, MAX unreachable) and
         # leaves the listener DISCONNECTED; only a missing session file — a
         # config error — still raises here.

@@ -1,6 +1,6 @@
 """Regression tests for MAX upload URLs without the legacy apiToken query."""
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -67,7 +67,7 @@ async def test_upload_uses_the_supplied_url_without_adding_auth_params(kind, que
     }]
 
 
-@pytest.mark.parametrize("kind", ["text", "photo", "media_group"])
+@pytest.mark.parametrize("kind", ["text", "photo", "video", "audio", "file", "media_group"])
 @pytest.mark.parametrize("message_id", [None, "12345"])
 async def test_photo_forward_is_logged_only_after_max_confirms_send(caplog, kind, message_id):
     user = UserMapping("alice", 555, 777)
@@ -76,15 +76,17 @@ async def test_photo_forward_is_logged_only_after_max_confirms_send(caplog, kind
     pool = AsyncMock(spec=MaxClientPool)
     pool.send_text.return_value = message_id
     pool.send_photo.return_value = message_id
+    pool.send_file.return_value = message_id
     pool.send_media_multi.return_value = message_id
     store = Mock()
+    store.journal.attempt.return_value = nullcontext()
     mirrors = Mock()
     bridge = Bridge(ConfigLookup(config), store, None, pool, mirrors)
     media = MediaInfo(b"jpeg", "photo.jpg", "image/jpeg")
     event = BridgeEvent(
         direction="tg-to-max", bridge_entry=entry, sender_display_name="Alice",
         sender_user_id=555, event_type=kind, source_msg_id=10,
-        media=media if kind == "photo" else None,
+        media=media if kind in ("photo", "video", "audio", "file") else None,
         media_list=[media, media] if kind == "media_group" else None,
     )
 
@@ -95,9 +97,9 @@ async def test_photo_forward_is_logged_only_after_max_confirms_send(caplog, kind
         assert f"Forwarded tg-to-max {kind}" in caplog.text
         assert "Error tg-to-max" not in caplog.text
         store.store.assert_called_once()
-        mirrors.mark_max.assert_called_once_with(message_id)
+        mirrors.mark_max.assert_called_once_with(2002, message_id)
     else:
-        assert f"Error tg-to-max {kind}" in caplog.text
+        assert f"Unconfirmed tg-to-max {kind}" in caplog.text
         assert "Forwarded" not in caplog.text
         store.store.assert_not_called()
         mirrors.mark_max.assert_not_called()

@@ -1,6 +1,9 @@
+import fcntl
+import hashlib
 import logging
 import os
 import shutil
+import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -103,11 +106,6 @@ def load_credentials(credentials_path: str | None = None) -> dict:
     return creds
 
 
-def _is_new_format(raw: dict) -> bool:
-    """Detect whether config uses new format (top-level users section)."""
-    return isinstance(raw.get("users"), list) and len(raw.get("users", [])) > 0
-
-
 def _parse_optional_sections(raw: dict, creds: dict) -> tuple['BotBridgeConfig | None', 'AdminBotConfig | None']:
     """Parse bot_bridge and admin_bot from credentials (primary) or config (fallback)."""
     # ── Bot bridge (DM + group forwarding) ──────────────────────────────────
@@ -149,8 +147,12 @@ def _to_int(value, field_name: str, context: str) -> int:
         ) from None
 
 
-def _load_new_format(raw: dict, creds: dict) -> AppConfig:
+def _parse_topology(raw: dict) -> tuple[list[UserMapping], list[BridgeEntry]]:
     """Parse new config format with top-level users and bridges sections."""
+    for section in ("users", "bridges"):
+        entries = raw.get(section, [])
+        if not isinstance(entries, list) or any(not isinstance(row, dict) for row in entries):
+            raise ValueError(f"{section} must be a list of mappings")
     # ── Parse users ─────────────────────────────────────────────────────────
     user_registry: dict[str, UserMapping] = {}
     for i, u in enumerate(raw.get("users", [])):
@@ -186,6 +188,10 @@ def _load_new_format(raw: dict, creds: dict) -> AppConfig:
         if not isinstance(user_names, list) or not user_names:
             raise ValueError(f"bridges[{i}].users must be a non-empty list")
 
+        if not all(isinstance(item, str) for item in user_names):
+            raise ValueError(f"bridges[{i}].users must contain user names")
+        if len(set(user_names)) != len(user_names):
+            raise ValueError(f"Duplicate user assignment in bridge {name!r}")
         for uname in user_names:
             uname = str(uname)
             if uname not in user_registry:
@@ -200,6 +206,21 @@ def _load_new_format(raw: dict, creds: dict) -> AppConfig:
                 user=user_registry[uname],
             ))
 
+    for field in ("telegram_user_id", "max_user_id"):
+        ids = [getattr(user, field) for user in user_registry.values()]
+        if len(ids) != len(set(ids)):
+            raise ValueError(f"Multiple users have the same {field}")
+    for field in ("telegram_chat_id", "max_chat_id"):
+        routes = {}
+        for entry in bridges:
+            key = getattr(entry, field)
+            if routes.setdefault(key, entry.name) != entry.name:
+                raise ValueError(f"Multiple bridges use the same {field}")
+    return list(user_registry.values()), bridges
+
+
+def _load_new_format(raw: dict, creds: dict) -> AppConfig:
+    users, bridges = _parse_topology(raw)
     if not bridges:
         raise ValueError("At least one bridge entry is required")
 
@@ -208,72 +229,7 @@ def _load_new_format(raw: dict, creds: dict) -> AppConfig:
     return AppConfig(
         api_id=creds["api_id"],
         api_hash=creds["api_hash"],
-        users=list(user_registry.values()),
-        bridges=bridges,
-        bot_bridge=bot_bridge_cfg,
-        admin_bot=admin_bot_cfg,
-    )
-
-
-def _load_old_format(raw: dict, creds: dict) -> AppConfig:
-    """Parse old config format (inline user per bridge entry). Backward compat."""
-    _log.warning(
-        "Old config format detected (inline user per bridge). "
-        "Run 'python -m src.setup migrate' to convert to the new format."
-    )
-
-    bridges: list[BridgeEntry] = []
-    bridge_name_pairs: dict[str, tuple[int, int]] = {}
-    seen_users: dict[str, UserMapping] = {}
-
-    for i, b in enumerate(raw.get("bridges", [])):
-        for f in ("name", "telegram_chat_id", "max_chat_id"):
-            if not b.get(f):
-                raise ValueError(f"bridges[{i}].{f} is required")
-        u = b.get("user", {})
-        for f in ("name", "telegram_user_id", "max_user_id"):
-            if not u.get(f):
-                raise ValueError(f"bridges[{i}].user.{f} is required")
-
-        tg_chat_id = _to_int(b["telegram_chat_id"], "telegram_chat_id", f"bridges[{i}]")
-        max_chat_id = _to_int(b["max_chat_id"], "max_chat_id", f"bridges[{i}]")
-        tg_user_id = _to_int(u["telegram_user_id"], "user.telegram_user_id", f"bridges[{i}]")
-        max_user_id = _to_int(u["max_user_id"], "user.max_user_id", f"bridges[{i}]")
-
-        pair = (tg_chat_id, max_chat_id)
-        name = str(b["name"])
-        prev_pair = bridge_name_pairs.get(name)
-        if prev_pair is None:
-            bridge_name_pairs[name] = pair
-        elif prev_pair != pair:
-            raise ValueError(
-                f"Bridge name {name!r} is reused for different chat pairs: "
-                f"{prev_pair} and {pair}. "
-                "Use unique names per chat pair."
-            )
-
-        user = UserMapping(
-            name=str(u["name"]),
-            telegram_user_id=tg_user_id,
-            max_user_id=max_user_id,
-        )
-        seen_users.setdefault(user.name, user)
-        bridges.append(BridgeEntry(
-            name=name,
-            telegram_chat_id=tg_chat_id,
-            max_chat_id=max_chat_id,
-            user=user,
-        ))
-
-    if not bridges:
-        raise ValueError("At least one bridge entry is required")
-
-    bot_bridge_cfg, admin_bot_cfg = _parse_optional_sections(raw, creds)
-
-    return AppConfig(
-        api_id=creds["api_id"],
-        api_hash=creds["api_hash"],
-        users=list(seen_users.values()),
+        users=users,
         bridges=bridges,
         bot_bridge=bot_bridge_cfg,
         admin_bot=admin_bot_cfg,
@@ -294,8 +250,7 @@ def load_config(
     if not path.exists():
         raise FileNotFoundError(f"Config file not found: {path}")
 
-    with open(path) as f:
-        raw = yaml.safe_load(f) or {}
+    raw = read_topology(path)
 
     # Try loading credentials from the dedicated file first.
     # Fall back to config.yaml values for backwards compatibility.
@@ -310,10 +265,7 @@ def load_config(
                 "Run 'python -m src.setup credentials' to set up Telegram API credentials."
             )
 
-    if _is_new_format(raw):
-        return _load_new_format(raw, creds)
-    else:
-        return _load_old_format(raw, creds)
+    return _load_new_format(raw, creds)
 
 
 # ── Migration ────────────────────────────────────────────────────────────────
@@ -328,55 +280,92 @@ def migrate_config(config_path: str = "config/config.yaml") -> bool:
     if not path.exists():
         raise FileNotFoundError(f"Config file not found: {path}")
 
-    with open(path) as f:
-        raw = yaml.safe_load(f) or {}
-
-    if _is_new_format(raw):
-        return False  # already new format
-
-    # Extract unique users
-    users: dict[str, dict] = {}
-    for b in raw.get("bridges", []):
-        u = b.get("user", {})
-        name = u.get("name", "")
-        if name and name not in users:
-            users[name] = {
-                "name": name,
-                "telegram_user_id": int(u["telegram_user_id"]),
-                "max_user_id": int(u["max_user_id"]),
-            }
-
-    # Group bridges by (name, tg_chat_id, max_chat_id), collect user names
-    bridge_groups: dict[tuple, dict] = {}
-    for b in raw.get("bridges", []):
-        key = (b["name"], int(b["telegram_chat_id"]), int(b["max_chat_id"]))
-        if key not in bridge_groups:
-            bridge_groups[key] = {
-                "name": b["name"],
-                "telegram_chat_id": int(b["telegram_chat_id"]),
-                "max_chat_id": int(b["max_chat_id"]),
-                "users": [],
-            }
-        user_name = b.get("user", {}).get("name", "")
-        if user_name and user_name not in bridge_groups[key]["users"]:
-            bridge_groups[key]["users"].append(user_name)
-
-    # Build new config dict
-    new_config: dict = {
-        "users": list(users.values()),
-        "bridges": list(bridge_groups.values()),
-    }
-    # Preserve optional sections
-    for section in ("dm_bridge", "admin_bot"):
-        if section in raw:
-            new_config[section] = raw[section]
-
-    # Backup and write
-    backup_path = path.with_suffix(".yaml.bak")
-    shutil.copy2(path, backup_path)
-    path.write_text(yaml.dump(new_config, allow_unicode=True, default_flow_style=False))
-
+    document = read_topology(path)
+    if not document.legacy:
+        return False
+    save_topology(path, document, backup_path=path.with_suffix(".yaml.bak"))
     return True
+
+
+def _normalize_legacy(raw: dict) -> dict:
+    users = {}
+    groups = {}
+    for i, bridge in enumerate(raw["bridges"]):
+        if not isinstance(bridge, dict) or not isinstance(bridge.get("user"), dict):
+            raise ValueError(f"bridges[{i}] requires an inline user")
+        user = bridge["user"]
+        name = user.get("name")
+        if not name or not isinstance(name, str) or not bridge.get("name"):
+            raise ValueError(f"bridges[{i}] requires bridge and user names")
+        if users.setdefault(name, user) != user:
+            raise ValueError(f"Conflicting legacy account definitions for {name!r}")
+        route = {key: value for key, value in bridge.items() if key != "user"}
+        group, members = groups.setdefault(bridge["name"], (route, []))
+        if group != route:
+            raise ValueError(f"Conflicting legacy chat pairs for {bridge['name']!r}")
+        members.append(name)
+    return {**raw, "users": list(users.values()),
+            "bridges": [dict(group, users=members) for group, members in groups.values()]}
+
+
+class TopologyDocument(dict):
+    """An editable topology plus the revision from which it was read."""
+
+    def __init__(self, data: dict, revision: bytes | None, legacy: bool = False):
+        super().__init__(data)
+        self.revision = revision
+        self.legacy = legacy
+
+
+def _contents(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _revision(content: bytes | None) -> bytes | None:
+    return hashlib.sha256(content).digest() if content is not None else None
+
+
+def read_topology(path: Path) -> TopologyDocument:
+    content = _contents(path)
+    raw = yaml.safe_load(content) if content else {}
+    if not isinstance(raw, dict):
+        raise ValueError("Expected a YAML mapping for the bridge topology")
+    routes = raw.get("bridges")
+    legacy = bool(isinstance(routes, list) and routes and not raw.get("users")
+                  and any(isinstance(route, dict) and "user" in route for route in routes))
+    if legacy:
+        raw = _normalize_legacy(raw)
+    _parse_topology(raw)
+    return TopologyDocument(raw, _revision(content), legacy)
+
+
+def save_topology(path: Path, data: TopologyDocument, *, backup_path: Path | None = None):
+    # An empty bridge list is valid while the CLI is setting up the first user.
+    _parse_topology(data)
+    encoded = yaml.safe_dump(dict(data), allow_unicode=True, sort_keys=False).encode()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(path.suffix + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if _revision(_contents(path)) != data.revision:
+            raise ValueError("Configuration changed during editing. Reopen it and retry.")
+        if backup_path is not None:
+            shutil.copy2(path, backup_path)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+            temp_path = Path(temp.name)
+            try:
+                temp.write(encoded)
+                temp.flush()
+                os.fsync(temp.fileno())
+                if path.exists():
+                    shutil.copymode(path, temp_path)
+                os.replace(temp_path, path)
+            finally:
+                temp_path.unlink(missing_ok=True)
+        data.revision = _revision(encoded)
+        data.legacy = False
 
 
 class ConfigLookup:
@@ -462,24 +451,3 @@ class ConfigLookup:
         for entry in self.config.bridges:
             seen.setdefault(entry.user.telegram_user_id, entry.user)
         return list(seen.values())
-
-    def update_max_user_id(self, old_user_id: int, new_user_id: int) -> int:
-        """Re-key all MAX routing entries from *old_user_id* to *new_user_id*.
-
-        Called at runtime when the authenticated user ID returned by the MAX
-        server differs from the value stored in config.yaml.  Returns the
-        number of entries that were updated.
-        """
-        to_update = [
-            (k, v) for k, v in self._by_max.items() if k[1] == old_user_id
-        ]
-        for (chat_id, _), entry in to_update:
-            del self._by_max[(chat_id, old_user_id)]
-            self._by_max[(chat_id, new_user_id)] = entry
-
-        if to_update:
-            _log.warning(
-                "MAX routing: corrected user_id %d → %d (%d chat entries)",
-                old_user_id, new_user_id, len(to_update),
-            )
-        return len(to_update)

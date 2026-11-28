@@ -6,6 +6,7 @@ from typing import Callable, Awaitable, Any
 from .bridge_client import BridgeMaxClient
 from ..bridge.formatting import max_elements_to_internal, prepend_text_fmt
 from ..bridge.mirror_tracker import MirrorTracker
+from ..delivery import DeliveryJournal
 from ..config import ConfigLookup
 from ..dedup import SeenIds
 from ..types import AppConfig, BridgeEvent, MediaInfo, UserMapping
@@ -32,6 +33,8 @@ PERMANENT_LOGIN_ERRORS = ("FAIL_LOGIN_TOKEN", "FAIL_WRONG_PASSWORD")
 def is_permanent_login_error(exc: BaseException) -> bool:
     """True for a MAX login rejection that only re-authentication can fix."""
     code = getattr(exc, "error", None)  # pymax.exceptions.Error carries it
+    if "ACCOUNT_MISMATCH" in str(exc):
+        return True
     if isinstance(code, str) and code in PERMANENT_LOGIN_ERRORS:
         return True
     text = str(exc)
@@ -55,11 +58,13 @@ class MaxListener:
         on_event: Callable[[BridgeEvent], Awaitable[None]],
         user: UserMapping,
         on_dm: Callable[..., Awaitable[None]] | None = None,
+        journal: DeliveryJournal | None = None,
     ):
         self.config = config
         self.lookup = lookup
         self.mirrors = mirror_tracker
         self.on_event = on_event
+        self.journal = journal
         self.on_dm = on_dm  # DM bridge callback (if enabled)
         self.user = user
         self.client: BridgeMaxClient | None = None
@@ -75,8 +80,6 @@ class MaxListener:
         # Duplicate suppression: a resumed MAX session can replay packets the
         # previous connection already delivered (reconnects happen daily).
         self._seen = SeenIds(f"max:{user.name}")
-        # Set of all known group/channel chat IDs (for DM detection)
-        self._known_group_ids: set[int] = set()
         # Set when MAX rejected the stored token for good (see
         # PERMANENT_LOGIN_ERRORS): the reconnect loop has stopped and only a
         # re-authentication plus restart brings this listener back.
@@ -144,38 +147,31 @@ class MaxListener:
 
         client = BridgeMaxClient(token=self._login_token, device_id=self._device_id,
                                  sessions_dir=self.config.sessions_dir)
-        client.set_raw_callback(self._enqueue_packet)
-        await client.connect_and_login()
-        self.client = client
+        pending = []
 
-        # Let the connection stabilize before making any requests.
-        # PyMax background tasks (recv, ping, outgoing) need a moment to
-        # fully initialize after _post_login_tasks().
-        await asyncio.sleep(2)
+        async def received(packet):
+            if self.client is client:
+                await self._enqueue_packet(packet)
+            elif pending is not None:
+                pending.append(packet)
 
-        # Verify (and auto-correct) MAX user ID
+        client.set_raw_callback(received)
         try:
-            if client.inner.me:
-                actual_id = int(client.inner.me.id)
-                if actual_id and actual_id != self._my_user_id:
-                    log.warning(
-                        "MAX user ID mismatch for '%s': config=%d server=%d "
-                        "— fixing routing table automatically",
-                        self.user.name, self._my_user_id, actual_id,
-                    )
-                    updated = self.lookup.update_max_user_id(self._my_user_id, actual_id)
-                    self._my_user_id = actual_id
-                    log.info(
-                        "MAX routing corrected for '%s': now uses server ID %d (%d entries updated)",
-                        self.user.name, actual_id, updated,
-                    )
-                else:
-                    log.info(
-                        "MAX user ID verified for '%s': %d (matches config)",
-                        self.user.name, self._my_user_id,
-                    )
-        except Exception as exc:
-            log.warning("Could not verify MAX user ID for '%s': %s", self.user.name, exc)
+            await client.connect_and_login()
+            actual_id = getattr(client.inner.me, "id", None)
+            if actual_id is None:
+                raise RuntimeError("MAX login response has no account identity")
+            if int(actual_id) != self._my_user_id:
+                raise RuntimeError("ACCOUNT_MISMATCH: MAX session belongs to a different account")
+        except BaseException:
+            pending = None
+            await client.disconnect()
+            raise
+        self.client = client
+        for packet in pending:
+            await self._enqueue_packet(packet)
+        pending = None
+        await asyncio.sleep(2)
 
         # Pre-populate name cache with members of bridged MAX chats.
         # Failures are non-fatal — names will be resolved on demand.
@@ -331,19 +327,8 @@ class MaxListener:
     async def _preload_chat_members(self):
         """Pre-load names of all members in bridged MAX chats into _name_cache.
 
-        Also builds _known_group_ids from the pymax chat/channel lists so that
-        the DM bridge can distinguish DMs from unconfigured groups.
-
-        Failures are non-fatal: names will be resolved on demand via
-        ``_resolve_sender_name``.
+        Failures are non-fatal: names can also be resolved on demand.
         """
-        # Collect all group/channel IDs visible to this account
-        if self.client:
-            for chat in self.client.inner.chats:
-                self._known_group_ids.add(chat.id)
-            for ch in self.client.inner.channels:
-                self._known_group_ids.add(ch.id)
-
         max_chat_ids = set()
         for entry in self.config.bridges:
             max_chat_ids.add(entry.max_chat_id)
@@ -542,14 +527,24 @@ class MaxListener:
         payload = packet.get("payload", {})
         chat_id = payload.get("chatId")
 
+        message = payload.get("message", {})
+        if (self.journal and message.get("cid") and message.get("status") not in ("EDITED", "REMOVED")
+                and self.journal.is_max_submission(chat_id, message.get("sender") or payload.get("fromUserId"),
+                                                   message["cid"])):
+            return
         if not self._is_primary_for(chat_id):
-            # DM bridge path: if this chat isn't a configured bridge,
-            # check if it's a DM and forward to the DM bridge.
-            if self.on_dm and chat_id and chat_id not in self._known_group_ids:
-                await self._handle_dm_message(packet)
+            if chat_id and self.on_dm and not self.lookup.get_primary_by_max(chat_id):
+                try:
+                    info = await self.client.chat_info(chat_id) if self.client else None
+                except Exception as exc:
+                    log.warning("MAX chat lookup failed: chat=%s error=%s", chat_id, type(exc).__name__)
+                    return
+                if info is not None and info.kind == "DIALOG":
+                    await self._handle_dm_message(packet, info.participants)
+                elif info is None:
+                    log.warning("Skipping MAX message with unknown chat type: chat=%s", chat_id)
             return
 
-        message = payload.get("message", {})
         msg_id = str(message.get("id", ""))
         sender_id = message.get("sender") or payload.get("fromUserId")
         status = message.get("status")
@@ -566,13 +561,13 @@ class MaxListener:
                   (message.get("text") or "")[:60],
                   [a.get("_type") for a in message.get("attaches", [])])
 
-        if not chat_id or not sender_id:
+        if not chat_id or not sender_id or not message.get("id"):
             return
 
         if msg_id and self._seen.seen(("msg", chat_id, msg_id)):
             return
 
-        if msg_id and self.mirrors.is_max_mirror(msg_id):
+        if msg_id and self.mirrors.is_max_mirror(chat_id, msg_id):
             log.debug("MAX msg %s → is mirror, skipping", msg_id)
             return
 
@@ -616,19 +611,9 @@ class MaxListener:
 
         # Emit failure fallback
         if failed_labels:
-            fail_text = f"{text or ''}\n" + "\n".join(
-                f"[{l} — media download failed]" for l in failed_labels
+            text = ((text + "\n") if text else "") + "\n".join(
+                f"[{label} — media download failed]" for label in failed_labels
             )
-            await self.on_event(BridgeEvent(
-                direction="max-to-tg",
-                bridge_entry=bridge_entry,
-                sender_display_name=sender_name,
-                sender_user_id=sender_id,
-                event_type="text",
-                text=fail_text.strip(),
-                reply_to_source_msg_id=reply_to,
-                source_msg_id=msg_id,
-            ))
 
         # Emit media event(s)
         if not downloaded:
@@ -646,6 +631,7 @@ class MaxListener:
                 reply_to_source_msg_id=reply_to,
                 source_msg_id=msg_id,
                 formatting=fmt,
+                content_incomplete=bool(failed_labels),
             ))
             return
         else:
@@ -661,6 +647,7 @@ class MaxListener:
                 reply_to_source_msg_id=reply_to,
                 source_msg_id=msg_id,
                 formatting=fmt,
+                content_incomplete=bool(failed_labels),
             ))
             return
 
@@ -675,6 +662,7 @@ class MaxListener:
                 reply_to_source_msg_id=reply_to,
                 source_msg_id=msg_id,
                 formatting=fmt,
+                content_incomplete=bool(failed_labels),
             ))
 
     # ── Forwarded messages ────────────────────────────────────────────────────
@@ -756,7 +744,7 @@ class MaxListener:
         downloaded: list[tuple[str, MediaInfo]] = []
         failed_labels: list[str] = []
 
-        for att in attaches:
+        for index, att in enumerate(attaches):
             att_type = att.get("_type", "")
             if att_type not in self._ATT_META:
                 continue
@@ -818,7 +806,7 @@ class MaxListener:
                     data = await download_media(media_url)
                     downloaded.append((
                         default_evt,
-                        MediaInfo(data=data, filename=fname, mime_type=mime),
+                        MediaInfo(data=data, filename=fname, mime_type=mime, source_index=index),
                     ))
                 except Exception as e:
                     log.error("Failed to download %s from %s: %s",
@@ -829,7 +817,7 @@ class MaxListener:
                     data = await try_download_media(video_candidates)
                     downloaded.append((
                         default_evt,
-                        MediaInfo(data=data, filename=fname, mime_type=mime),
+                        MediaInfo(data=data, filename=fname, mime_type=mime, source_index=index),
                     ))
                 except Exception as e:
                     log.error("Failed to download %s from %d candidates: %s",
@@ -844,7 +832,7 @@ class MaxListener:
 
     # ── DM bridge handler ──────────────────────────────────────────────────────
 
-    async def _handle_dm_message(self, packet: dict):
+    async def _handle_dm_message(self, packet: dict, participants: frozenset[int]):
         """Handle a message from a DM chat — forward to DM bridge.
 
         Supports all message types: text, media (photo/video/file/audio),
@@ -857,7 +845,7 @@ class MaxListener:
         sender_id = message.get("sender") or payload.get("fromUserId")
         status = message.get("status")
 
-        if not chat_id or not sender_id or not msg_id:
+        if not chat_id or not sender_id or not message.get("id"):
             return
 
         if status not in ("EDITED", "REMOVED") and self._seen.seen(
@@ -867,18 +855,15 @@ class MaxListener:
         # Echo prevention: rely on MirrorTracker.
         # In MAX DMs, the notification arrives at the SENDER's connection,
         # so sender_id == self._my_user_id is the normal case for outgoing DMs.
-        if self.mirrors.is_max_mirror(msg_id):
+        if self.mirrors.is_max_mirror(chat_id, msg_id):
             return
 
-        # Determine DM direction:
-        # - sender == self → outgoing DM (we sent it to chat_id user)
-        #   → recipient is the chat_id user, forward to their bot chat
-        # - sender != self → incoming DM (someone sent it to us)
-        #   → recipient is us (self._my_user_id), forward to our bot chat
-        if sender_id == self._my_user_id:
-            recipient_user_id = chat_id  # the other party
-        else:
-            recipient_user_id = self._my_user_id  # us
+        # An outgoing dialog can belong to another configured participant.
+        recipient_user_id = self.user.max_user_id
+        if sender_id == self._my_user_id and self._my_user_id in participants and len(participants) == 2:
+            partner, = participants - {self._my_user_id}
+            if any(u.max_user_id == partner for u in self.lookup.get_unique_users()):
+                recipient_user_id = partner
 
         if status == "EDITED":
             text = message.get("text")
@@ -888,7 +873,7 @@ class MaxListener:
             await self.on_dm(
                 sender_id=sender_id, sender_name=sender_name,
                 chat_id=chat_id, msg_id=msg_id, text=text,
-                event_type="edit", formatting=fmt,
+                event_type="edit", formatting=fmt, revision=message.get("updateTime") or message.get("time"),
                 recipient_max_user_id=recipient_user_id,
             )
             return
@@ -927,14 +912,8 @@ class MaxListener:
         )
 
         if failed_labels:
-            fail_text = f"{text or ''}\n" + "\n".join(
-                f"[{l} — media download failed]" for l in failed_labels
-            )
-            await self.on_dm(
-                sender_id=sender_id, sender_name=sender_name,
-                chat_id=chat_id, msg_id=msg_id,
-                text=fail_text.strip(), event_type="text",
-                recipient_max_user_id=recipient_user_id,
+            text = ((text + "\n") if text else "") + "\n".join(
+                f"[{label} — media download failed]" for label in failed_labels
             )
 
         if downloaded:
@@ -944,7 +923,7 @@ class MaxListener:
                 chat_id=chat_id, msg_id=msg_id,
                 text=text, event_type="media",
                 media_list=media_list, formatting=fmt,
-                recipient_max_user_id=recipient_user_id,
+                recipient_max_user_id=recipient_user_id, content_incomplete=bool(failed_labels),
             )
             return
 
@@ -953,7 +932,7 @@ class MaxListener:
                 sender_id=sender_id, sender_name=sender_name,
                 chat_id=chat_id, msg_id=msg_id,
                 text=text, event_type="text", formatting=fmt,
-                recipient_max_user_id=recipient_user_id,
+                recipient_max_user_id=recipient_user_id, content_incomplete=bool(failed_labels),
             )
 
     # ── Edit / delete / reaction handlers ─────────────────────────────────────
@@ -969,7 +948,7 @@ class MaxListener:
             hash(message.get("text") or ""),
         )):
             return
-        if self.mirrors.is_max_mirror(msg_id):
+        if self.mirrors.is_max_mirror(chat_id, msg_id):
             return
         bridge_entry = self.lookup.get_primary_by_max(chat_id)
         if not bridge_entry:
@@ -1036,7 +1015,7 @@ class MaxListener:
             return
 
         our_emoji: str | None = payload.get("yourReaction") or None
-        if self.mirrors.is_max_reaction_mirror(message_id, our_emoji):
+        if self.mirrors.is_max_reaction_mirror(chat_id, self.user.max_user_id, message_id, our_emoji):
             return
 
         log.debug("MAX reaction: chat=%s msg=%s emoji=%r", chat_id, message_id, our_emoji)

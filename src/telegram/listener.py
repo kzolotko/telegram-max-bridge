@@ -8,7 +8,7 @@ from pyrogram.types import Message
 from pyrogram.handlers import MessageHandler, EditedMessageHandler, DeletedMessagesHandler, RawUpdateHandler
 from pyrogram.raw.types import UpdateMessageReactions, PeerChannel, PeerChat, ReactionEmoji
 
-from ..bridge.formatting import MIRROR_MARKER, tg_entities_to_internal
+from ..bridge.formatting import MIRROR_MARKER, split_echo_marker, tg_entities_to_internal
 from ..bridge.mirror_tracker import MirrorTracker
 from ..config import ConfigLookup
 from ..bridge_state import BridgeState
@@ -38,7 +38,6 @@ class TelegramListener:
         client: Client,
         user: UserMapping,
         bot_user_id: int | None = None,
-        remap_bot_msg: Callable[[int, int], None] | None = None,
         message_store: MessageStore | None = None,
         bridge_state: BridgeState | None = None,
     ):
@@ -49,7 +48,6 @@ class TelegramListener:
         self.client = client
         self.user = user
         self._bot_user_id: int | None = bot_user_id
-        self._remap_bot_msg = remap_bot_msg
         self._store = message_store
         self._state = bridge_state
         self._history_task: asyncio.Task | None = None
@@ -67,16 +65,6 @@ class TelegramListener:
         # Reaction cache: (chat_id, msg_id) → last known "chosen" emoji (or None)
         # Used to detect changes and avoid sending duplicate/empty reaction syncs.
         self._reaction_cache: dict[tuple[int, int], str | None] = {}
-        # TG user IDs that belong to bridge accounts (including the bot).
-        # Any message arriving from one of these accounts is likely a mirror
-        # sent by the bridge.  Used to handle a race condition where the TG
-        # update arrives before bridge.py finishes calling mark_tg().
-        bridge_ids: set[int] = {
-            entry.user.telegram_user_id for entry in config.bridges
-        }
-        if bot_user_id is not None:
-            bridge_ids.add(bot_user_id)
-        self._bridge_tg_user_ids: frozenset[int] = frozenset(bridge_ids)
 
     async def start(self) -> int:
         started_at = time.time()
@@ -95,6 +83,10 @@ class TelegramListener:
         # calling at most one handler per group).
         self.client.add_handler(RawUpdateHandler(self._handle_raw_update), group=-1)
 
+        secondary = {entry.telegram_chat_id for entry in self.config.bridges
+                     if entry.user.telegram_user_id == self.user.telegram_user_id} - set(chat_ids)
+        if secondary:
+            self.client.add_handler(MessageHandler(self._observe_alias, filters.chat(list(secondary))))
         me = await self.client.get_me()
         if chat_ids and self._store is not None:
             self._history_task = asyncio.create_task(self._watch_history(chat_ids, started_at))
@@ -141,7 +133,9 @@ class TelegramListener:
             for msg in page:
                 if msg.id <= cursor or msg.date.timestamp() < cutoff:
                     break
-                if msg.text and not msg.text.startswith(MIRROR_MARKER):
+                if (msg.text or msg.caption or "").startswith(MIRROR_MARKER):
+                    await self._observe_alias(self.client, msg)
+                elif msg.text:
                     pending.append(msg)
             if page[-1].id <= cursor or page[-1].date.timestamp() < cutoff or len(page) < 20:
                 break
@@ -155,13 +149,25 @@ class TelegramListener:
                 continue
             if msg.from_user and msg.from_user.id == self._bot_user_id:
                 continue
-            if self._store.get_max_msg_id(chat_id, msg.id, entry.max_chat_id):
+            if self._store.get_max_msg_id(chat_id, msg.id, entry.max_chat_id, tg_account_id=self.user.telegram_user_id):
                 continue
             log.info("Recovering Telegram text from history: chat=%s id=%s", chat_id, msg.id)
             await self._handle_message(self.client, msg)
-            if self._store.get_max_msg_id(chat_id, msg.id, entry.max_chat_id):
+            if self._store.get_max_msg_id(chat_id, msg.id, entry.max_chat_id, tg_account_id=self.user.telegram_user_id):
                 log.info("MAX confirmed recovered Telegram text: chat=%s id=%s", chat_id, msg.id)
         return newest
+
+    async def _observe_alias(self, client, message):
+        if self._store is None or not message.from_user or message.forward_date:
+            return
+        token, _ = split_echo_marker(message.text or message.caption or "")
+        if token:
+            self._store.observe_echo(token, message.chat.id, message.from_user.id,
+                                     self.user.telegram_user_id, message.id)
+
+    async def _emit(self, event):
+        event.source_tg_account_id = self.user.telegram_user_id
+        await self.on_event(event)
 
     async def _handle_message(self, client: Client, message: Message):
         try:
@@ -170,56 +176,13 @@ class TelegramListener:
             if self._seen.seen(("msg", message.chat.id, message.id)):
                 return
 
-            # MirrorTracker check (works reliably for supergroups)
-            if self.mirrors.is_tg_mirror(message.id):
-                log.debug("TG msg %s → is mirror (tracker), skipping", message.id)
+            if (message.text or message.caption or "").startswith(MIRROR_MARKER):
+                await self._observe_alias(client, message)
                 return
-
-            # MIRROR_MARKER check (works for regular groups where msg IDs
-            # differ per user — the marker is embedded in the text itself)
-            msg_text = message.text or message.caption or ""
-            if msg_text.startswith(MIRROR_MARKER):
-                log.debug("TG msg %s → has mirror marker, skipping", message.id)
-                # In regular groups, bot and user see different msg IDs.
-                # Store user-perspective ID so replies to bot messages resolve.
-                if (self._remap_bot_msg
-                        and message.from_user
-                        and message.from_user.id == self._bot_user_id):
-                    await asyncio.sleep(2.0)
-                    self._remap_bot_msg(message.chat.id, message.id)
+            if self.mirrors.is_tg_mirror(message.chat.id, self.user.telegram_user_id, message.id):
                 return
-
-            # Late-check for bridge accounts: a TG update can arrive at this
-            # listener before bridge.py finishes calling mark_tg() — notably
-            # during media uploads where send_photo/send_video involves multiple
-            # internal awaits.  Yielding once lets the bridge task complete and
-            # call mark_tg() so the re-check below can suppress the echo.
-            sender_id_peek = message.from_user.id if message.from_user else None
-            if sender_id_peek in self._bridge_tg_user_ids:
-                # Give the bridge task time to call mark_tg() after send_photo/
-                # send_video completes.  Photo uploads can take several hundred
-                # milliseconds; 2 s is a comfortable upper bound even on slow
-                # connections while still suppressing the echo reliably.
-                # This delay ONLY applies to messages from bridge accounts, which
-                # in production are exclusively bridge-forwarded (echo) messages,
-                # so it has no impact on real user message latency.
-                await asyncio.sleep(2.0)
-                if self.mirrors.is_tg_mirror(message.id):
-                    log.debug("TG msg %s → mirror (late check), skipping", message.id)
-                    return
-                if msg_text.startswith(MIRROR_MARKER):
-                    if (self._remap_bot_msg
-                            and message.from_user
-                            and message.from_user.id == self._bot_user_id):
-                        self._remap_bot_msg(message.chat.id, message.id)
-                    return
-                # Bot messages without MIRROR_MARKER (e.g. non-first media
-                # group items where only the first item gets a caption).
-                # Skip to prevent echo back to MAX.
-                if (message.from_user
-                        and message.from_user.id == self._bot_user_id):
-                    log.debug("TG msg %s → bot msg without marker, skipping", message.id)
-                    return
+            if message.from_user and message.from_user.id == self._bot_user_id:
+                return
 
             bridge_entry = self.lookup.get_primary_by_tg(message.chat.id)
             if not bridge_entry:
@@ -246,7 +209,7 @@ class TelegramListener:
                 cap_fmt = tg_entities_to_internal(
                     message.caption or "", message.caption_entities,
                 )
-                await self.on_event(BridgeEvent(
+                await self._emit(BridgeEvent(
                     direction="tg-to-max",
                     bridge_entry=bridge_entry,
                     sender_display_name=sender_name,
@@ -263,7 +226,7 @@ class TelegramListener:
                 cap_fmt = tg_entities_to_internal(
                     message.caption or "", message.caption_entities,
                 )
-                await self.on_event(BridgeEvent(
+                await self._emit(BridgeEvent(
                     direction="tg-to-max",
                     bridge_entry=bridge_entry,
                     sender_display_name=sender_name,
@@ -282,7 +245,7 @@ class TelegramListener:
                 cap_fmt = tg_entities_to_internal(
                     message.caption or "", message.caption_entities,
                 )
-                await self.on_event(BridgeEvent(
+                await self._emit(BridgeEvent(
                     direction="tg-to-max",
                     bridge_entry=bridge_entry,
                     sender_display_name=sender_name,
@@ -299,7 +262,7 @@ class TelegramListener:
                 cap_fmt = tg_entities_to_internal(
                     message.caption or "", message.caption_entities,
                 )
-                await self.on_event(BridgeEvent(
+                await self._emit(BridgeEvent(
                     direction="tg-to-max",
                     bridge_entry=bridge_entry,
                     sender_display_name=sender_name,
@@ -312,7 +275,7 @@ class TelegramListener:
                     formatting=cap_fmt or None,
                 ))
             elif message.sticker:
-                await self.on_event(BridgeEvent(
+                await self._emit(BridgeEvent(
                     direction="tg-to-max",
                     bridge_entry=bridge_entry,
                     sender_display_name=sender_name,
@@ -324,7 +287,7 @@ class TelegramListener:
                 ))
             elif message.poll:
                 poll_text = self._format_poll(message.poll)
-                await self.on_event(BridgeEvent(
+                await self._emit(BridgeEvent(
                     direction="tg-to-max",
                     bridge_entry=bridge_entry,
                     sender_display_name=sender_name,
@@ -336,7 +299,7 @@ class TelegramListener:
                 ))
             elif message.text:
                 text_fmt = tg_entities_to_internal(message.text, message.entities)
-                await self.on_event(BridgeEvent(
+                await self._emit(BridgeEvent(
                     direction="tg-to-max",
                     bridge_entry=bridge_entry,
                     sender_display_name=sender_name,
@@ -354,6 +317,8 @@ class TelegramListener:
 
     def _cache_msg_chat(self, msg_id: int, chat_id: int):
         """Store msg_id → chat_id mapping for delete resolution in regular groups."""
+        if chat_id <= -1000000000000:
+            return
         self._msg_chat_cache[msg_id] = chat_id
         if len(self._msg_chat_cache) > self._MSG_CACHE_MAX:
             # Evict oldest 10% of entries (dict preserves insertion order)
@@ -412,6 +377,7 @@ class TelegramListener:
 
         # Download all media and pick caption from whichever message has it
         media_list: list[MediaInfo] = []
+        downloaded_ids = []
         caption: str | None = None
         caption_entities = None
 
@@ -423,6 +389,7 @@ class TelegramListener:
             media = await self._download_media(msg)
             if media:
                 media_list.append(media)
+                downloaded_ids.append(msg.id)
 
         if not media_list:
             log.warning("Album %s: all downloads failed, skipping", group_id)
@@ -430,7 +397,7 @@ class TelegramListener:
 
         fmt = tg_entities_to_internal(caption or "", caption_entities)
 
-        await self.on_event(BridgeEvent(
+        await self._emit(BridgeEvent(
             direction="tg-to-max",
             bridge_entry=bridge_entry,
             sender_display_name=sender_name,
@@ -440,7 +407,8 @@ class TelegramListener:
             media_list=media_list,
             reply_to_source_msg_id=reply_to,
             source_msg_id=messages[0].id,  # first message ID for store mapping
-            source_msg_ids=[m.id for m in messages],
+            source_msg_ids=downloaded_ids,
+            content_incomplete=len(media_list) != len(messages),
             formatting=fmt or None,
         ))
         log.debug("Flushed album %s: %d media items", group_id, len(media_list))
@@ -492,7 +460,7 @@ class TelegramListener:
                 return  # no change
 
             # Echo suppression — skip reactions the bridge itself set
-            if self.mirrors.is_tg_reaction_mirror(msg_id, our_emoji):
+            if self.mirrors.is_tg_reaction_mirror(chat_id, self.user.telegram_user_id, msg_id, our_emoji):
                 self._reaction_cache[cache_key] = our_emoji
                 return
 
@@ -502,7 +470,7 @@ class TelegramListener:
 
             self._reaction_cache[cache_key] = our_emoji
 
-            await self.on_event(BridgeEvent(
+            await self._emit(BridgeEvent(
                 direction="tg-to-max",
                 bridge_entry=bridge_entry,
                 sender_display_name=self.user.name,
@@ -536,7 +504,7 @@ class TelegramListener:
             )):
                 return
 
-            if self.mirrors.is_tg_mirror(message.id):
+            if self.mirrors.is_tg_mirror(message.chat.id, self.user.telegram_user_id, message.id):
                 return
 
             msg_text = message.text or message.caption or ""
@@ -554,7 +522,7 @@ class TelegramListener:
             edit_entities = message.entities if message.text else message.caption_entities
             edit_fmt = tg_entities_to_internal(edit_text, edit_entities)
 
-            await self.on_event(BridgeEvent(
+            await self._emit(BridgeEvent(
                 direction="tg-to-max",
                 bridge_entry=bridge_entry,
                 sender_display_name=sender_name,
@@ -585,7 +553,7 @@ class TelegramListener:
                 if self._seen.seen(("del", chat_id, message.id)):
                     continue
 
-                await self.on_event(BridgeEvent(
+                await self._emit(BridgeEvent(
                     direction="tg-to-max",
                     bridge_entry=bridge_entry,
                     sender_display_name="Unknown",

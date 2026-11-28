@@ -7,13 +7,15 @@ personal TG chat with the bot.
 Handles all message types: text, photos, files, stickers, edits, deletes.
 """
 
-import io
+import hashlib
 import logging
 
 from pyrogram import Client, filters
 from pyrogram.types import Message
 from pyrogram.handlers import MessageHandler
 
+from .telegram.sender import TelegramSender
+from .delivery import AlreadySubmitted, DeliveryFailed, DeliveryJournal, DeliveryStatus, UnconfirmedDelivery
 from .dm_store import DmStore, DmContext
 from .max.client_pool import MaxClientPool
 from .bridge.mirror_tracker import MirrorTracker
@@ -32,11 +34,13 @@ class DmBridge:
         mirror_tracker: MirrorTracker,
         dm_store: DmStore,
         users: list[UserMapping],
+        journal: DeliveryJournal,
     ):
         self.bot = bot_client
         self.max_pool = max_pool
         self.mirrors = mirror_tracker
         self.store = dm_store
+        self.journal = journal
         self.users = users
         self._by_max: dict[int, UserMapping] = {u.max_user_id: u for u in users}
         self._by_tg: dict[int, UserMapping] = {u.telegram_user_id: u for u in users}
@@ -67,13 +71,7 @@ class DmBridge:
         pass
 
     def _resolve_user(self, recipient_max_user_id: int | None) -> UserMapping | None:
-        if recipient_max_user_id:
-            user = self._by_max.get(recipient_max_user_id)
-            if user:
-                return user
-        if len(self.users) == 1:
-            return self.users[0]
-        return None
+        return self._by_max.get(recipient_max_user_id)
 
     # ── MAX DM → TG bot ─────────────────────────────────────────────────────
 
@@ -88,95 +86,73 @@ class DmBridge:
         event_type: str = "text",
         media_list: list[tuple[str, MediaInfo]] | None = None,
         formatting: list[dict] | None = None,
+        content_incomplete: bool = False,
+        revision: int | None = None,
     ):
         user = self._resolve_user(recipient_max_user_id)
         if not user:
             log.warning("DM from %s: can't determine recipient (max_uid=%s)",
                         sender_name, recipient_max_user_id)
-            return
+            return DeliveryStatus.SKIPPED
 
         tg_owner = user.telegram_user_id
+        success = DeliveryStatus.PARTIAL if content_incomplete else DeliveryStatus.CONFIRMED
+        if content_incomplete:
+            log.warning("Incomplete MAX DM attachment download: chat=%s id=%s", chat_id, msg_id)
 
         try:
+            sender = TelegramSender(self.bot, tg_owner)
+            context = DmContext(max_user_id=sender_id, max_chat_id=chat_id,
+                                max_msg_id=msg_id, sender_name=sender_name, max_account_id=user.max_user_id)
             if event_type == "delete":
-                # We can't delete bot messages by MAX msg_id easily —
-                # just notify the user
-                await self.bot.send_message(
-                    chat_id=tg_owner,
-                    text=f"[{sender_name} deleted a message]",
-                )
-                return
-
-            if event_type == "edit":
-                display = f"[{sender_name}] ✏️: {text}" if text else f"[{sender_name}] ✏️: [no text]"
-                bot_msg = await self.bot.send_message(chat_id=tg_owner, text=display)
-                self.store.store(
-                    bot_msg.id,
-                    DmContext(max_user_id=sender_id, max_chat_id=chat_id,
-                             max_msg_id=msg_id, sender_name=sender_name),
-                    tg_owner_id=tg_owner,
-                )
-                log.debug("MAX DM edit → TG bot: from %s → %s bot_msg=%d",
-                         sender_name, user.name, bot_msg.id)
-                return
-
-            if event_type == "sticker":
-                display = f"[{sender_name}]: [Sticker]"
-                bot_msg = await self.bot.send_message(chat_id=tg_owner, text=display)
-                self.store.store(
-                    bot_msg.id,
-                    DmContext(max_user_id=sender_id, max_chat_id=chat_id,
-                             max_msg_id=msg_id, sender_name=sender_name),
-                    tg_owner_id=tg_owner,
-                )
-                return
-
+                with self.journal.attempt("max-dm-to-tg", chat_id, tg_owner, msg_id, "delete"):
+                    await sender.text(f"[{sender_name} deleted a message]")
+                return DeliveryStatus.CONFIRMED
             if event_type == "media" and media_list:
-                caption = f"[{sender_name}]: {text}" if text else f"[{sender_name}]:"
-                # Send each media item via bot
-                first_bot_msg = None
-                for evt_type, media in media_list:
-                    file = io.BytesIO(media.data)
-                    file.name = media.filename
-                    if evt_type == "photo":
-                        bot_msg = await self.bot.send_photo(
-                            chat_id=tg_owner, photo=file,
-                            caption=caption if not first_bot_msg else None,
-                        )
-                    else:
-                        bot_msg = await self.bot.send_document(
-                            chat_id=tg_owner, document=file,
-                            caption=caption if not first_bot_msg else None,
-                        )
-                    if not first_bot_msg:
-                        first_bot_msg = bot_msg
-                        caption = None  # only first item gets caption
-
-                if first_bot_msg:
-                    self.store.store(
-                        first_bot_msg.id,
-                        DmContext(max_user_id=sender_id, max_chat_id=chat_id,
-                                 max_msg_id=msg_id, sender_name=sender_name),
-                        tg_owner_id=tg_owner,
-                    )
-                    log.debug("MAX DM media → TG bot: %d item(s) from %s → %s",
-                             len(media_list), sender_name, user.name)
-                return
-
-            # Default: text message
-            display = f"[{sender_name}]: {text}" if text else f"[{sender_name}]: [no text]"
-            bot_msg = await self.bot.send_message(chat_id=tg_owner, text=display)
-            self.store.store(
-                bot_msg.id,
-                DmContext(max_user_id=sender_id, max_chat_id=chat_id,
-                         max_msg_id=msg_id, sender_name=sender_name),
-                tg_owner_id=tg_owner,
-            )
-            log.debug("MAX DM → TG bot: from %s (chat=%s) → %s bot_msg=%d",
-                     sender_name, chat_id, user.name, bot_msg.id)
-
-        except Exception as e:
-            log.error("Failed to forward MAX DM to bot: %s", e, exc_info=True)
+                caption = f"[{sender_name}]: {text or ''}".rstrip()
+                results = set()
+                for index, (kind, media) in enumerate(media_list):
+                    part = media.source_index if media.source_index is not None else index
+                    key = ("max-dm-to-tg", chat_id, tg_owner, msg_id, f"media-{part}")
+                    try:
+                        with self.journal.attempt(*key):
+                            mid = await sender.media(kind, media, caption if index == 0 else None)
+                            self.store.store(mid, context, tg_owner_id=tg_owner)
+                        results.add(success)
+                    except AlreadySubmitted:
+                        if self.journal.status(*key) != "confirmed":
+                            results.add(DeliveryStatus.UNKNOWN)
+                    except DeliveryFailed:
+                        results.add(DeliveryStatus.FAILED)
+                    except UnconfirmedDelivery:
+                        results.add(DeliveryStatus.UNKNOWN)
+                for status in (DeliveryStatus.UNKNOWN, DeliveryStatus.FAILED):
+                    if status in results:
+                        log.warning("DM attachments %s: chat=%s id=%s", status.value, chat_id, msg_id)
+                        return status
+                return success if results else DeliveryStatus.SKIPPED
+            if event_type == "edit":
+                display = f"[{sender_name}] ✏️: {text or '[no text]'}"
+            elif event_type == "sticker":
+                display = f"[{sender_name}]: [Sticker]"
+            else:
+                display = f"[{sender_name}]: {text or '[no text]'}"
+            part = event_type
+            if event_type == "edit":
+                digest = hashlib.sha256(display.encode()).hexdigest()
+                part = f"edit-{revision}-{digest}"
+            with self.journal.attempt("max-dm-to-tg", chat_id, tg_owner, msg_id, part):
+                mid = await sender.text(display)
+                self.store.store(mid, context, tg_owner_id=tg_owner)
+            return success
+        except AlreadySubmitted:
+            return DeliveryStatus.SKIPPED
+        except DeliveryFailed as exc:
+            log.warning("Rejected DM id=%s: %s", msg_id, exc)
+            return DeliveryStatus.FAILED
+        except Exception as exc:
+            log.warning("Unconfirmed DM id=%s: %s", msg_id, type(exc).__name__)
+            return DeliveryStatus.UNKNOWN
 
     # ── TG bot non-reply hint ──────────────────────────────────────────────
 
@@ -207,74 +183,50 @@ class DmBridge:
                 log.error("Bot reply from unknown TG user %s", tg_user_id)
                 return
 
+            if ctx.max_account_id != user.max_user_id:
+                log.warning("Skipped DM reply after a MAX account change: TG user=%s", tg_user_id)
+                return DeliveryStatus.SKIPPED
             max_user_id = user.max_user_id
-            # Reply target: use the original conversation's chat_id.
-            # In MAX DMs from our listener's perspective, chatId is the
-            # conversation partner's user ID — the correct target for
-            # send_message.  ctx.max_user_id (message.sender) can differ
-            # from chatId and is not always a valid send target.
+            # MAX dialog IDs may differ from either participant ID.
             max_chat_id = ctx.max_chat_id
 
-            # Photo reply
+            with self.journal.attempt("tg-dm-to-max", tg_user_id, self.store.bot_id, message.id, "reply"):
+                await self._send_reply(message, max_user_id, max_chat_id, ctx.max_msg_id)
+            return DeliveryStatus.CONFIRMED
+        except AlreadySubmitted:
+            return DeliveryStatus.SKIPPED
+        except DeliveryFailed as exc:
+            log.warning("Rejected DM reply id=%s: %s", message.id, exc)
+            return DeliveryStatus.FAILED
+        except Exception as exc:
+            log.warning("Unconfirmed DM reply id=%s: %s", message.id, type(exc).__name__)
+            return DeliveryStatus.UNKNOWN
+
+    async def _send_reply(self, message, max_user_id, max_chat_id, reply_to):
+        media = message.document or message.video or message.audio or message.voice
+        if message.photo or media:
+            data = await self._download_tg_media(message)
+            if not data:
+                raise DeliveryFailed("Telegram attachment could not be downloaded")
+            caption = message.caption or ""
             if message.photo:
-                data = await self._download_tg_media(message)
-                if data:
-                    max_msg_id = await self.max_pool.send_photo(
-                        max_user_id=max_user_id, chat_id=max_chat_id,
-                        photo_data=data, caption=message.caption or "",
-                    )
-                    if max_msg_id:
-                        self.mirrors.mark_max(max_msg_id)
-                        log.debug("TG bot photo reply → MAX DM: %s → %s",
-                                 user.name, ctx.sender_name)
-                return
-
-            # Document/file reply
-            if message.document or message.video or message.audio or message.voice:
-                data = await self._download_tg_media(message)
-                if data:
-                    fname = "file"
-                    mime = "application/octet-stream"
-                    if message.document:
-                        fname = message.document.file_name or "document"
-                        mime = message.document.mime_type or mime
-                    elif message.video:
-                        fname = message.video.file_name or "video.mp4"
-                        mime = message.video.mime_type or "video/mp4"
-                    elif message.audio:
-                        fname = message.audio.file_name or "audio.mp3"
-                        mime = message.audio.mime_type or "audio/mpeg"
-                    elif message.voice:
-                        fname = "voice.ogg"
-                        mime = "audio/ogg"
-
-                    max_msg_id = await self.max_pool.send_file(
-                        max_user_id=max_user_id, chat_id=max_chat_id,
-                        file_data=data, filename=fname,
-                        caption=message.caption or "",
-                    )
-                    if max_msg_id:
-                        self.mirrors.mark_max(max_msg_id)
-                        log.debug("TG bot file reply → MAX DM: %s → %s (%s)",
-                                 user.name, ctx.sender_name, fname)
-                return
-
-            # Text reply
-            reply_text = message.text or message.caption or ""
-            if not reply_text:
-                return
-
-            max_msg_id = await self.max_pool.send_text(
-                max_user_id=max_user_id, chat_id=max_chat_id, text=reply_text,
-            )
-            if max_msg_id:
-                self.mirrors.mark_max(max_msg_id)
-                log.debug("TG bot reply → MAX DM: %s → %s (chat=%s)",
-                         user.name, ctx.sender_name, max_chat_id)
+                mid = await self.max_pool.send_photo(max_user_id, max_chat_id, data, caption=caption, reply_to=reply_to)
             else:
-                log.error("Failed to send reply to MAX DM (chat=%s)", max_chat_id)
-        except Exception as e:
-            log.error("Error handling bot reply: %s", e, exc_info=True)
+                filename = getattr(media, "file_name", None)
+                if message.voice:
+                    filename = "voice.ogg"
+                mid = await self.max_pool.send_file(
+                    max_user_id, max_chat_id, data, filename or "file",
+                    media.mime_type or "application/octet-stream", caption, reply_to,
+                )
+        else:
+            text = message.text or message.caption
+            if not text:
+                raise DeliveryFailed("Unsupported Telegram reply")
+            mid = await self.max_pool.send_text(max_user_id, max_chat_id, text, reply_to=reply_to)
+        if not mid:
+            raise UnconfirmedDelivery("Missing MAX acknowledgement for DM reply")
+        self.mirrors.mark_max(max_chat_id, mid)
 
     async def _download_tg_media(self, message: Message) -> bytes | None:
         try:

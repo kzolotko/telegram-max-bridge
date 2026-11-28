@@ -54,6 +54,7 @@ class MediaInfo:
     data: bytes
     filename: str
     mime_type: str
+    source_index: int | None = None  # original attachment position in MAX
 
 
 @dataclass
@@ -73,3 +74,5 @@ class BridgeEvent:
     formatting: Optional[list[dict]] = None  # platform-agnostic formatting entities
     media_list: Optional[list['MediaInfo']] = None  # multiple media (album / multi-attach)
     reaction_emoji: Optional[str] = None  # emoji string; None = remove reaction
+    content_incomplete: bool = False
+    source_tg_account_id: int | None = None  # Telegram account that observed the source ID

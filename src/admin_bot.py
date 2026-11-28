@@ -21,7 +21,7 @@ from pyrogram.handlers import MessageHandler
 from pyrogram.types import Message
 
 from .bridge_state import BridgeState
-from .config import load_telegram_proxy
+from .config import load_telegram_proxy, read_topology, save_topology, TopologyDocument
 from .log_buffer import LogRingBuffer
 from .max.bridge_client import BridgeMaxClient
 from .max.device_profile import app_version
@@ -212,16 +212,11 @@ class AdminBot:
         parts.append(f"{mins}m")
         return " ".join(parts)
 
-    def _read_config_raw(self) -> dict:
-        path = Path(CONFIG_FILE)
-        if not path.exists():
-            return {}
-        with open(path) as f:
-            return yaml.safe_load(f) or {}
+    def _read_config_raw(self) -> TopologyDocument:
+        return read_topology(Path(CONFIG_FILE))
 
-    def _write_config_raw(self, data: dict):
-        path = Path(CONFIG_FILE)
-        path.write_text(yaml.dump(data, allow_unicode=True, default_flow_style=False))
+    def _write_config_raw(self, data: TopologyDocument):
+        save_topology(Path(CONFIG_FILE), data)
 
     def _get_bridge_names(self) -> list[str]:
         raw = self._read_config_raw()
@@ -320,6 +315,11 @@ class AdminBot:
             else:
                 status = "connected" if (c and c.is_connected) else "DISCONNECTED"
             lines.append(f"  MAX listener {listener.user.name}: {status}")
+
+        for direction in ("tg-to-max", "max-to-tg"):
+            confirmed = self.state.last_confirmation.get(direction)
+            timestamp = confirmed.strftime("%Y-%m-%d %H:%M:%S UTC") if confirmed else "none since startup"
+            lines.append(f"Last confirmed group operation {direction}: {timestamp}")
 
         # Pause state
         if self.state.is_globally_paused:

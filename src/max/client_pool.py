@@ -4,11 +4,13 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING
 from urllib.parse import quote
+from contextlib import contextmanager
 
-from pymax.exceptions import SocketNotConnectedError, SocketSendError
+from pymax.exceptions import Error as MaxError
 from pymax.files import File as PyMaxFile
 
 from .bridge_client import BridgeMaxClient
+from ..delivery import DeliveryFailed, DeliveryJournal, UnconfirmedDelivery
 from ..types import AppConfig, MediaInfo, UserMapping
 from .session import MaxSession
 from .media import (
@@ -38,8 +40,8 @@ def wire_filename(name: str) -> str:
     """
     return quote(name, safe="-_.!~*'()")
 
-# Number of automatic retry attempts on send failure.
-_MAX_RETRIES = 2
+# Connection checks before submitting a write.
+_CONNECTION_RETRIES = 2
 
 # Seconds to wait for the listener's reconnect loop to recover
 # before retrying a failed send.  The listener detects dead connections
@@ -47,14 +49,13 @@ _MAX_RETRIES = 2
 # (2 s delay + 1-2 s connect + 1 s post-login).
 _LISTENER_RECONNECT_WAIT = 4
 
-# Only these exception types indicate a broken connection worth retrying.
-# Server-side errors (rate limits, session state, etc.) are NOT connection
-# problems — retrying on those just causes cascading failures.
-#
-# TimeoutError is included because a send that times out waiting for a response
-# almost always means a dead socket (half-open TCP connection where the server
-# stopped responding without sending FIN/RST).
-_CONNECTION_ERRORS = (SocketNotConnectedError, SocketSendError, TimeoutError)
+@contextmanager
+def preparing_attachments():
+    # Only uploads happen here. No message has been submitted.
+    try:
+        yield
+    except Exception as exc:
+        raise DeliveryFailed("Could not prepare MAX attachment") from exc
 
 
 class MaxClientPool:
@@ -69,7 +70,8 @@ class MaxClientPool:
     server would kick the older session after ~4 minutes.
     """
 
-    def __init__(self, config: AppConfig):
+    def __init__(self, config: AppConfig, journal: DeliveryJournal | None = None):
+        self.journal = journal
         self.config = config
         self._listeners: dict[int, MaxListener] = {}  # max_user_id -> listener
         self._user_ids: list[int] = []
@@ -90,7 +92,7 @@ class MaxClientPool:
                 )
                 continue
 
-            login_token = session.load()
+            session.load()
             device_id = session.load_device_id()
             if not device_id:
                 log.warning(
@@ -124,15 +126,6 @@ class MaxClientPool:
 
     # ── Client access ─────────────────────────────────────────────────────────
 
-    def _resolve_user_id(self, max_user_id: int | None) -> int | None:
-        """Resolve max_user_id — if None, pick the first available."""
-        if max_user_id and max_user_id in self._listeners:
-            return max_user_id
-        if not max_user_id:
-            for uid in self._listeners:
-                return uid
-        return None
-
     async def _get_live_client(self, max_user_id: int) -> BridgeMaxClient | None:
         """Get the listener's client if it's connected, else None.
 
@@ -147,180 +140,87 @@ class MaxClientPool:
             return None
         return listener.client
 
-    # ── Message ID extraction ─────────────────────────────────────────────────
+    async def _ready_client(self, user_id: int | None) -> BridgeMaxClient:
+        if user_id not in self._listeners:
+            raise DeliveryFailed("No configured MAX account")
+        for attempt in range(_CONNECTION_RETRIES + 1):
+            client = await self._get_live_client(user_id)
+            if client is not None:
+                return client
+            if attempt < _CONNECTION_RETRIES:
+                await asyncio.sleep(_LISTENER_RECONNECT_WAIT)
+        raise DeliveryFailed("No connected MAX client")
+
+    def _reserve_cid(self, chat_id, sender_id):
+        return self.journal.reserve_max_cid(chat_id, sender_id) if self.journal else None
 
     @staticmethod
-    def _extract_msg_id(response: dict | None) -> str | None:
-        """Extract message ID from MAX API response.
+    async def _submit(request):
+        # Waiting for a connection is safe. Once submitted, a timeout may
+        # mean the acknowledgement was lost after the message was accepted.
+        try:
+            response = await request
+        except MaxError as exc:
+            if exc.error == "no_message":
+                raise UnconfirmedDelivery("MAX response has no message") from exc
+            raise DeliveryFailed("MAX rejected the request") from exc
+        except Exception as exc:
+            raise UnconfirmedDelivery("MAX response unavailable") from exc
+        payload = response.get("payload") if isinstance(response, dict) else None
+        if isinstance(payload, dict) and payload.get("error"):
+            raise DeliveryFailed("MAX rejected the request")
+        return response
 
-        The ID can appear in two places depending on the endpoint:
-          - payload.messageId  (some endpoints)
-          - payload.message.id (send_message / reply_message)
-        """
-        if not response or "payload" not in response:
-            return None
-        payload = response["payload"]
-        msg_id = payload.get("messageId")
-        if not msg_id:
-            msg = payload.get("message")
-            if isinstance(msg, dict):
-                msg_id = msg.get("id")
-        return str(msg_id) if msg_id else None
+    @classmethod
+    async def _confirmed_id(cls, request, chat_id: int) -> str:
+        response = await cls._submit(request)
+        payload = response.get("payload") if isinstance(response, dict) else None
+        if not isinstance(payload, dict):
+            raise UnconfirmedDelivery("Missing MAX acknowledgement")
+        message = payload.get("message", payload if "type" in payload and "time" in payload else {})
+        if not isinstance(message, dict):
+            raise UnconfirmedDelivery("Invalid MAX message in acknowledgement")
+        ids = {str(value) for value in (payload.get("messageId"), message.get("id"))
+               if value is not None}
+        if (len(ids) != 1 or message.get("chatId") not in (None, chat_id)
+                or payload.get("chatId") not in (None, chat_id)):
+            raise UnconfirmedDelivery("Ambiguous MAX acknowledgement")
+        mid = ids.pop()
+        if not mid.isascii() or not mid.isdecimal() or int(mid) <= 0:
+            raise UnconfirmedDelivery("Invalid MAX message ID")
+        return mid
 
-    # ── Send operations with retry ────────────────────────────────────────────
+    async def send_text(self, max_user_id: int, chat_id: int, text: str,
+                        reply_to: str | None = None, elements: list[dict] | None = None) -> str:
+        client = await self._ready_client(max_user_id)
+        return await self._confirmed_id(client.send_message(
+            chat_id=chat_id, text=text, reply_to=int(reply_to) if reply_to else None,
+            elements=elements, cid=self._reserve_cid(chat_id, max_user_id),
+        ), chat_id)
 
-    async def send_text(
-        self,
-        max_user_id: int | None,
-        chat_id: int,
-        text: str,
-        reply_to: str | None = None,
-        elements: list[dict] | None = None,
-    ) -> str | None:
-        uid = self._resolve_user_id(max_user_id)
-        if uid is None:
-            return None
+    async def edit_text(self, max_user_id: int, chat_id: int, message_id: str,
+                        text: str, elements: list[dict] | None = None) -> None:
+        client = await self._ready_client(max_user_id)
+        confirmed = await self._confirmed_id(client.edit_message(
+            chat_id=chat_id, message_id=int(message_id), text=text, elements=elements,
+        ), chat_id)
+        if confirmed != str(message_id):
+            raise UnconfirmedDelivery("MAX acknowledged a different edit")
 
-        for attempt in range(_MAX_RETRIES + 1):
-            client = await self._get_live_client(uid)
-            if not client:
-                if attempt < _MAX_RETRIES:
-                    log.warning("send_text: no live client for user %s — waiting for reconnect", uid)
-                    await asyncio.sleep(_LISTENER_RECONNECT_WAIT)
-                    continue
-                log.error("send_text: no live client for user %s after %d attempts", uid, attempt + 1)
-                return None
-            try:
-                response = await client.send_message(
-                    chat_id=chat_id,
-                    text=text,
-                    reply_to=int(reply_to) if reply_to else None,
-                    elements=elements,
-                )
-                return self._extract_msg_id(response)
-            except _CONNECTION_ERRORS as e:
-                if attempt < _MAX_RETRIES:
-                    log.warning("send_text failed (attempt %d): %s — waiting for reconnect",
-                                attempt + 1, e)
-                    await asyncio.sleep(_LISTENER_RECONNECT_WAIT)
-                else:
-                    log.error("send_text failed after %d attempts: %s", attempt + 1, e)
-                    return None
-            except Exception as e:
-                log.warning("send_text: non-retryable error: %s", e)
-                return None
+    async def delete_msg(self, max_user_id: int, chat_id: int, message_id: str) -> None:
+        client = await self._ready_client(max_user_id)
+        if await self._submit(client.delete_message(chat_id, [int(message_id)])) is not True:
+            raise UnconfirmedDelivery("MAX did not confirm deletion")
 
-    async def edit_text(
-        self,
-        max_user_id: int | None,
-        chat_id: int,
-        message_id: str,
-        text: str,
-        elements: list[dict] | None = None,
-    ):
-        uid = self._resolve_user_id(max_user_id)
-        if uid is None:
-            return
-
-        for attempt in range(_MAX_RETRIES + 1):
-            client = await self._get_live_client(uid)
-            if not client:
-                if attempt < _MAX_RETRIES:
-                    await asyncio.sleep(_LISTENER_RECONNECT_WAIT)
-                    continue
-                log.error("edit_text: no live client for user %s", uid)
-                return
-            try:
-                await client.edit_message(
-                    chat_id=chat_id,
-                    message_id=int(message_id),
-                    text=text,
-                    elements=elements,
-                )
-                return
-            except _CONNECTION_ERRORS as e:
-                if attempt < _MAX_RETRIES:
-                    log.warning("edit_text failed (attempt %d): %s — waiting for reconnect",
-                                attempt + 1, e)
-                    await asyncio.sleep(_LISTENER_RECONNECT_WAIT)
-                else:
-                    log.error("edit_text failed after %d attempts: %s", attempt + 1, e)
-            except Exception as e:
-                log.warning("edit_text: non-retryable error: %s", e)
-                return
-
-    async def delete_msg(
-        self,
-        max_user_id: int | None,
-        chat_id: int,
-        message_id: str,
-    ):
-        uid = self._resolve_user_id(max_user_id)
-        if uid is None:
-            return
-
-        for attempt in range(_MAX_RETRIES + 1):
-            client = await self._get_live_client(uid)
-            if not client:
-                if attempt < _MAX_RETRIES:
-                    await asyncio.sleep(_LISTENER_RECONNECT_WAIT)
-                    continue
-                log.error("delete_msg: no live client for user %s", uid)
-                return
-            try:
-                await client.delete_message(
-                    chat_id=chat_id,
-                    message_ids=[int(message_id)],
-                )
-                return
-            except _CONNECTION_ERRORS as e:
-                if attempt < _MAX_RETRIES:
-                    log.warning("delete_msg failed (attempt %d): %s — waiting for reconnect",
-                                attempt + 1, e)
-                    await asyncio.sleep(_LISTENER_RECONNECT_WAIT)
-                else:
-                    log.error("delete_msg failed after %d attempts: %s", attempt + 1, e)
-            except Exception as e:
-                log.warning("delete_msg: non-retryable error: %s", e)
-                return
-
-    async def send_photo(
-        self,
-        max_user_id: int | None,
-        chat_id: int,
-        photo_data: bytes,
-        filename: str = "photo.jpg",
-        caption: str = "",
-        reply_to: str | None = None,
-    ) -> str | None:
-        uid = self._resolve_user_id(max_user_id)
-        if uid is None:
-            return None
-
-        for attempt in range(_MAX_RETRIES + 1):
-            client = await self._get_live_client(uid)
-            if not client:
-                if attempt < _MAX_RETRIES:
-                    await asyncio.sleep(_LISTENER_RECONNECT_WAIT)
-                    continue
-                log.error("send_photo: no live client for user %s", uid)
-                return None
-            try:
-                upload_url = await get_upload_url(client)
-                photo_token = await upload_photo_to_url(upload_url, photo_data, filename)
-                response = await send_photo_message(client, chat_id, photo_token, caption, reply_to)
-                return self._extract_msg_id(response)
-            except _CONNECTION_ERRORS as e:
-                if attempt < _MAX_RETRIES:
-                    log.warning("send_photo failed (attempt %d): %s — waiting for reconnect",
-                                attempt + 1, e)
-                    await asyncio.sleep(_LISTENER_RECONNECT_WAIT)
-                else:
-                    log.error("send_photo failed after %d attempts: %s", attempt + 1, e)
-                    return None
-            except Exception as e:
-                log.warning("send_photo: non-retryable error: %s", e)
-                return None
+    async def send_photo(self, max_user_id: int, chat_id: int, photo_data: bytes,
+                         filename: str = "photo.jpg", caption: str = "", reply_to: str | None = None) -> str:
+        client = await self._ready_client(max_user_id)
+        with preparing_attachments():
+            url = await get_upload_url(client)
+            token = await upload_photo_to_url(url, photo_data, filename)
+        return await self._confirmed_id(
+            send_photo_message(client, chat_id, token, caption, reply_to, cid=self._reserve_cid(chat_id, max_user_id)), chat_id,
+        )
 
     async def _upload_file_with_fallback(
         self, client: BridgeMaxClient, file_data: bytes,
@@ -351,121 +251,44 @@ class MaxClientPool:
             raise RuntimeError(f"Both upload methods failed for {filename!r}")
         return file_info
 
-    async def send_file(
-        self,
-        max_user_id: int | None,
-        chat_id: int,
-        file_data: bytes,
-        filename: str,
-        content_type: str = "application/octet-stream",
-        caption: str = "",
-        reply_to: str | None = None,
-    ) -> str | None:
-        uid = self._resolve_user_id(max_user_id)
-        if uid is None:
-            return None
+    async def send_file(self, max_user_id: int, chat_id: int, file_data: bytes, filename: str,
+                        content_type: str = "application/octet-stream", caption: str = "",
+                        reply_to: str | None = None) -> str:
+        client = await self._ready_client(max_user_id)
+        with preparing_attachments():
+            info = await self._upload_file_with_fallback(client, file_data, filename, content_type)
+        return await self._confirmed_id(
+            send_file_message(client, chat_id, info, caption, reply_to, cid=self._reserve_cid(chat_id, max_user_id)), chat_id,
+        )
 
-        for attempt in range(_MAX_RETRIES + 1):
-            client = await self._get_live_client(uid)
-            if not client:
-                if attempt < _MAX_RETRIES:
-                    await asyncio.sleep(_LISTENER_RECONNECT_WAIT)
-                    continue
-                log.error("send_file: no live client for user %s", uid)
-                return None
-            try:
-                file_info = await self._upload_file_with_fallback(
-                    client, file_data, filename, content_type,
-                )
-                response = await send_file_message(client, chat_id, file_info, caption, reply_to)
-                return self._extract_msg_id(response)
-            except _CONNECTION_ERRORS as e:
-                if attempt < _MAX_RETRIES:
-                    log.warning("send_file failed (attempt %d): %s — waiting for reconnect",
-                                attempt + 1, e)
-                    await asyncio.sleep(_LISTENER_RECONNECT_WAIT)
+    async def react(self, max_user_id: int, chat_id: int, message_id: str, emoji: str | None) -> None:
+        client = await self._ready_client(max_user_id)
+        request = (client.add_reaction(chat_id, message_id, emoji) if emoji
+                   else client.remove_reaction(chat_id, message_id))
+        response = await self._submit(request)
+        if not isinstance(response, dict) or not isinstance(response.get("payload"), dict):
+            raise UnconfirmedDelivery("MAX did not confirm reaction")
+
+    async def send_media_multi(self, max_user_id: int, chat_id: int, media_items: list[MediaInfo],
+                               caption: str = "", reply_to: str | None = None,
+                               elements: list[dict] | None = None) -> str:
+        client = await self._ready_client(max_user_id)
+        attaches = []
+        with preparing_attachments():
+            for item in media_items:
+                if item.mime_type.startswith("image/"):
+                    url = await get_upload_url(client)
+                    token = await upload_photo_to_url(url, item.data, item.filename)
+                    attaches.append({"_type": "PHOTO", "photoToken": token})
                 else:
-                    log.error("send_file failed after %d attempts: %s", attempt + 1, e)
-                    return None
-            except Exception as e:
-                log.warning("send_file: non-retryable error: %s", e)
-                return None
-
-    async def react(
-        self,
-        max_user_id: int | None,
-        chat_id: int,
-        message_id: str,
-        emoji: str | None,
-    ) -> None:
-        """Add or remove a reaction on a MAX message.
-
-        Pass *emoji=None* (or empty string) to remove the current reaction.
-        """
-        uid = self._resolve_user_id(max_user_id)
-        if uid is None:
-            return
-        client = await self._get_live_client(uid)
-        if not client:
-            return
-        try:
-            if emoji:
-                await client.add_reaction(chat_id, message_id, emoji)
-            else:
-                await client.remove_reaction(chat_id, message_id)
-        except Exception as e:
-            log.warning("react(%s, %s, %r) failed: %s", message_id, uid, emoji, e)
-
-    async def send_media_multi(
-        self,
-        max_user_id: int | None,
-        chat_id: int,
-        media_items: list[MediaInfo],
-        caption: str = "",
-        reply_to: str | None = None,
-        elements: list[dict] | None = None,
-    ) -> str | None:
-        """Send a single MAX message with multiple attachments (photo/video/file mix)."""
-        uid = self._resolve_user_id(max_user_id)
-        if uid is None:
-            return None
-
-        for attempt in range(_MAX_RETRIES + 1):
-            client = await self._get_live_client(uid)
-            if not client:
-                if attempt < _MAX_RETRIES:
-                    await asyncio.sleep(_LISTENER_RECONNECT_WAIT)
-                    continue
-                log.error("send_media_multi: no live client for user %s", uid)
-                return None
-            try:
-                attaches: list[dict] = []
-                for mi in media_items:
-                    if mi.mime_type.startswith("image/"):
-                        upload_url = await get_upload_url(client)
-                        token = await upload_photo_to_url(upload_url, mi.data, mi.filename)
-                        attaches.append({"_type": "PHOTO", "photoToken": token})
-                    else:
-                        info = await self._upload_file_with_fallback(
-                            client, mi.data, mi.filename, mi.mime_type,
-                        )
-                        attaches.append(info)
-
-                response = await send_multi_media_message(
-                    client, chat_id, attaches, caption, elements, reply_to
-                )
-                return self._extract_msg_id(response)
-            except _CONNECTION_ERRORS as e:
-                if attempt < _MAX_RETRIES:
-                    log.warning("send_media_multi failed (attempt %d): %s — waiting for reconnect",
-                                attempt + 1, e)
-                    await asyncio.sleep(_LISTENER_RECONNECT_WAIT)
-                else:
-                    log.error("send_media_multi failed after %d attempts: %s", attempt + 1, e)
-                    return None
-            except Exception as e:
-                log.warning("send_media_multi: non-retryable error: %s", e)
-                return None
+                    attaches.append(await self._upload_file_with_fallback(
+                        client, item.data, item.filename, item.mime_type,
+                    ))
+        return await self._confirmed_id(
+            send_multi_media_message(client, chat_id, attaches, caption, elements, reply_to,
+                                     cid=self._reserve_cid(chat_id, max_user_id)),
+            chat_id,
+        )
 
     async def stop(self):
         # Pool doesn't own clients — listeners handle lifecycle.

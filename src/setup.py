@@ -27,7 +27,7 @@ from pyrogram.enums import ChatType
 from .max.native_client import NativeMaxAuth
 from .max.bridge_client import BridgeMaxClient
 from .max.session import MaxSession
-from .config import load_credentials, load_telegram_proxy, migrate_config
+from .config import load_credentials, load_telegram_proxy, migrate_config, read_topology, save_topology, TopologyDocument
 
 
 SEP = "─" * 60
@@ -99,70 +99,8 @@ def _load_existing_config() -> tuple[list[dict], list[dict], dict]:
       - bridges: list of {name, telegram_chat_id, max_chat_id, users: [name, ...]}
       - extra_sections: dict with legacy config sections (dm_bridge, admin_bot, etc.)
     """
-    config_path = Path(CONFIG_FILE)
-    if not config_path.exists():
-        return [], [], {}
-
-    try:
-        raw = yaml.safe_load(config_path.read_text()) or {}
-    except Exception:
-        return [], [], {}
-
-    extra = {}
-    for key in ("dm_bridge", "admin_bot"):
-        if key in raw:
-            extra[key] = raw[key]
-
-    # New format: top-level users section
-    if isinstance(raw.get("users"), list) and raw["users"]:
-        users = []
-        for u in raw["users"]:
-            users.append({
-                "name": u.get("name", ""),
-                "telegram_user_id": u.get("telegram_user_id"),
-                "max_user_id": u.get("max_user_id"),
-            })
-
-        bridges = []
-        for b in raw.get("bridges", []):
-            bridges.append({
-                "name": b.get("name", ""),
-                "telegram_chat_id": b.get("telegram_chat_id"),
-                "max_chat_id": b.get("max_chat_id"),
-                "users": list(b.get("users", [])),
-            })
-        return users, bridges, extra
-
-    # Old format: inline user per bridge entry
-    seen_users: dict[str, dict] = {}
-    bridge_groups: dict[tuple, dict] = {}
-
-    for b in raw.get("bridges", []):
-        u = b.get("user", {})
-        user_name = u.get("name", "")
-        if user_name and user_name not in seen_users:
-            seen_users[user_name] = {
-                "name": user_name,
-                "telegram_user_id": u.get("telegram_user_id"),
-                "max_user_id": u.get("max_user_id"),
-            }
-
-        tg_id = b.get("telegram_chat_id")
-        max_id = b.get("max_chat_id")
-        bname = b.get("name", "")
-        key = (bname, tg_id, max_id)
-
-        if key not in bridge_groups:
-            bridge_groups[key] = {
-                "name": bname,
-                "telegram_chat_id": tg_id,
-                "max_chat_id": max_id,
-                "users": [],
-            }
-        if user_name and user_name not in bridge_groups[key]["users"]:
-            bridge_groups[key]["users"].append(user_name)
-
-    return list(seen_users.values()), list(bridge_groups.values()), extra
+    document = read_topology(Path(CONFIG_FILE))
+    return document.get("users", []), document.get("bridges", []), document
 
 
 def write_config(
@@ -178,33 +116,12 @@ def write_config(
         bridges: list of {name, telegram_chat_id, max_chat_id, users: [name, ...]}
         extra_sections: optional dict with dm_bridge, admin_bot, etc.
     """
-    config: dict = {"users": [], "bridges": []}
-
-    for u in users:
-        if u.get("max_user_id") is None:
-            raise ValueError(
-                f"User '{u.get('name', '?')}' has no max_user_id. "
-                "Run setup again and provide a valid MAX user ID."
-            )
-        config["users"].append({
-            "name": u["name"],
-            "telegram_user_id": int(u["telegram_user_id"]),
-            "max_user_id": int(u["max_user_id"]),
-        })
-
-    for b in bridges:
-        config["bridges"].append({
-            "name": b["name"],
-            "telegram_chat_id": int(b["telegram_chat_id"]),
-            "max_chat_id": int(b["max_chat_id"]),
-            "users": list(b["users"]),
-        })
-
-    if extra_sections:
-        config.update(extra_sections)
-
     path = Path(output_path)
-    path.write_text(yaml.dump(config, allow_unicode=True, default_flow_style=False))
+    document = extra_sections if isinstance(extra_sections, TopologyDocument) else read_topology(path)
+    if extra_sections and extra_sections is not document:
+        document.update(extra_sections)
+    document.update(users=users, bridges=bridges)
+    save_topology(path, document)
     print(f"\n  ✅ Config written to: {path.resolve()}")
 
 
@@ -1305,8 +1222,8 @@ async def _remove_user_from_bridge_flow(
             write_config(users, bridges, CONFIG_FILE, extra_sections)
             print(f"  ✅ Bridge '{target_bridge['name']}' removed.")
             return
-        if not confirm("Keep empty bridge?"):
-            return
+        print("  A bridge requires at least one user.")
+        return
 
     bridge_users.remove(target_name)
     write_config(users, bridges, CONFIG_FILE, extra_sections)

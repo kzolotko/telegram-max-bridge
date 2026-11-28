@@ -76,7 +76,7 @@ class _FakeMessage:
 
 
 class _FakeMirrorTracker:
-    def is_tg_mirror(self, msg_id):
+    def is_tg_mirror(self, chat_id, account_id, msg_id):
         return False
 
 
@@ -126,7 +126,7 @@ async def test_history_recovers_missing_text_once_across_pages():
     listener._bot_user_id = 777
     messages[2].from_user = _FakeUser(777)
     listener._store = Mock()
-    listener._store.get_max_msg_id.side_effect = lambda chat, mid, target: "ack" if mid == 4 else None
+    listener._store.get_max_msg_id.side_effect = lambda chat, mid, target, **kw: "ack" if mid == 4 else None
     # Live notification before the poll, and a late notification after recovery.
     await listener._handle_message(None, messages[4])
 

@@ -29,6 +29,7 @@ from pyrogram.types import Message
 
 from pymax.files import File as PyMaxFile
 
+from src.bridge.formatting import split_echo_marker
 from src.max.bridge_client import BridgeMaxClient
 from src.max.media import (
     get_upload_url,
@@ -42,9 +43,6 @@ from src.max.media import (
 
 log = logging.getLogger("e2e.clients")
 
-# Invisible zero-width marker used by the bridge to tag its own TG messages.
-# Test client strips it so predicates can match on visible text only.
-_MIRROR_MARKER = "\u200b"
 
 
 # ── Unified event envelope ────────────────────────────────────────────────────
@@ -257,8 +255,7 @@ class TgTestClient:
 
     async def _on_message(self, _client: Client, message: Message) -> None:
         text = message.text or message.caption or ""
-        if text.startswith(_MIRROR_MARKER):
-            text = text[len(_MIRROR_MARKER):]
+        _, text = split_echo_marker(text)
         await self._queue.put(ReceivedEvent(
             kind="message",
             chat_id=message.chat.id,
@@ -270,8 +267,7 @@ class TgTestClient:
 
     async def _on_edited(self, _client: Client, message: Message) -> None:
         text = message.text or message.caption or ""
-        if text.startswith(_MIRROR_MARKER):
-            text = text[len(_MIRROR_MARKER):]
+        _, text = split_echo_marker(text)
         await self._queue.put(ReceivedEvent(
             kind="edit",
             chat_id=message.chat.id,

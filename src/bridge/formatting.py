@@ -295,3 +295,18 @@ def prepend_sender_name_fmt(
     Returns ``(new_text, shifted_entities)``.
     """
     return prepend_text_fmt(f"[{name}]: ", text, entities)
+
+
+def echo_marker(token: str) -> str:
+    """Encode a per-item delivery token using 16 invisible variation selectors."""
+    return MIRROR_MARKER + "".join(chr(0xFE00 + int(n, 16)) for n in token)
+
+
+def split_echo_marker(text: str) -> tuple[str | None, str]:
+    if not text.startswith(MIRROR_MARKER):
+        return None, text
+    body = text[len(MIRROR_MARKER):]
+    digits = body[:16]
+    if len(digits) == 16 and all(0xFE00 <= ord(c) <= 0xFE0F for c in digits):
+        return "".join(format(ord(c) - 0xFE00, "x") for c in digits), body[16:]
+    return None, body

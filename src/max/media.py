@@ -69,11 +69,12 @@ async def send_photo_message(
     photo_token: str,
     caption: str = "",
     reply_to: str | None = None,
+    *, cid: int | None = None,
 ) -> dict:
     """Send a message with a photo attachment."""
     message = {
         "text": caption,
-        "cid": randint(1750000000000, 2000000000000),
+        "cid": cid or randint(1750000000000, 2000000000000),
         "elements": [],
         "attaches": [{"_type": "PHOTO", "photoToken": photo_token}],
     }
@@ -161,11 +162,12 @@ async def send_file_message(
     file_info: dict,
     caption: str = "",
     reply_to: str | None = None,
+    *, cid: int | None = None,
 ) -> dict:
     """Send a message with a file/video/audio attachment."""
     message = {
         "text": caption,
-        "cid": randint(1750000000000, 2000000000000),
+        "cid": cid or randint(1750000000000, 2000000000000),
         "elements": [],
         "attaches": [file_info],
     }
@@ -185,11 +187,12 @@ async def send_multi_media_message(
     caption: str = "",
     elements: list[dict] | None = None,
     reply_to: str | None = None,
+    *, cid: int | None = None,
 ) -> dict:
     """Send a single message with multiple attachments (photo/file/video mix)."""
     message = {
         "text": caption,
-        "cid": randint(1750000000000, 2000000000000),
+        "cid": cid or randint(1750000000000, 2000000000000),
         "elements": elements or [],
         "attaches": attaches,
     }

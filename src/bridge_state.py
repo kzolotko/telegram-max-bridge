@@ -1,6 +1,8 @@
 """Shared mutable state for bridge pause/resume control."""
 
 import time
+from datetime import datetime, timezone
+
 
 class BridgeState:
     """Tracks global and per-bridge pause flags.
@@ -10,6 +12,7 @@ class BridgeState:
     """
 
     def __init__(self):
+        self.last_confirmation: dict[str, datetime] = {}
         self._paused_global: bool = False
         self._paused_bridges: set[str] = set()
         self._global_resumed_at = 0.0
@@ -47,3 +50,6 @@ class BridgeState:
 
     def last_resume(self, name: str) -> float:
         return max(self._global_resumed_at, self._bridge_resumed_at.get(name, 0.0))
+
+    def record_confirmation(self, direction: str):
+        self.last_confirmation[direction] = datetime.now(timezone.utc)

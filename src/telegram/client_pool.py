@@ -30,6 +30,8 @@ class TelegramClientPool:
             try:
                 await client.start()
                 me = await client.get_me()
+                if me.id != user.telegram_user_id:
+                    raise ValueError("Telegram session belongs to a different account")
             except Exception as e:
                 log.warning(
                     "Failed to start Telegram client for %s: %s — skipping user",

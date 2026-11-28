@@ -11,6 +11,7 @@ import asyncio
 import logging
 import os
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -90,6 +91,19 @@ def build_user_agent() -> UserAgentPayload:
              ua["deviceType"], ua["appVersion"], ua.get("buildNumber", "-"))
     # Keys are the wire (camelCase) names — the model accepts aliases.
     return DeviceUserAgent(**ua)
+
+
+@dataclass(frozen=True)
+class ChatInfo:
+    kind: str
+    participants: frozenset[int] = frozenset()
+
+    @classmethod
+    def from_metadata(cls, kind, participants):
+        if kind not in ("CHAT", "CHANNEL", "DIALOG"):
+            return None
+        ids = frozenset(int(value) for value in (participants or {}) if str(value).isdecimal())
+        return cls(kind, ids)
 
 
 class BridgeMaxClient:
@@ -192,6 +206,7 @@ class BridgeMaxClient:
         text: str,
         reply_to: int | None = None,
         elements: list[dict] | None = None,
+        cid: int | None = None,
     ) -> dict[str, Any]:
         """Send a text message, optionally as a reply.
 
@@ -200,8 +215,8 @@ class BridgeMaxClient:
         PyMax's ReplyLink serialises messageId as a *string*, but the MAX
         server requires an *integer* — using _send_message_raw avoids this.
         """
-        if elements is not None or reply_to is not None:
-            return await self._send_message_raw(chat_id, text, reply_to, elements or [])
+        if elements is not None or reply_to is not None or cid is not None:
+            return await self._send_message_raw(chat_id, text, reply_to, elements or [], cid=cid, notify=elements is None and reply_to is None)
 
         msg = await self.inner.send_message(
             text=text,
@@ -219,6 +234,8 @@ class BridgeMaxClient:
         text: str,
         reply_to: int | None,
         elements: list[dict],
+        cid: int | None = None,
+        notify: bool = False,
     ) -> dict[str, Any]:
         """Send message with explicit elements, bypassing PyMax markdown parsing."""
         link = None
@@ -230,22 +247,19 @@ class BridgeMaxClient:
             "chatId": chat_id,
             "message": {
                 "text": text,
-                "cid": int(time.time() * 1000),
+                "cid": cid or int(time.time() * 1000),
                 "elements": elements,
                 "attaches": [],
                 **({"link": link} if link else {}),
             },
-            "notify": False,
+            "notify": notify,
         }
 
         data = await self.inner._send_and_wait(
             opcode=Opcode(64),  # MSG_SEND
             payload=payload,
         )
-        if not data or not data.get("payload"):
-            return {}
-        msg = data["payload"].get("message", {})
-        return {"payload": {"message": {"id": msg.get("id"), "chatId": msg.get("chatId")}}}
+        return data
 
     async def edit_message(
         self,
@@ -291,10 +305,7 @@ class BridgeMaxClient:
             opcode=Opcode(67),  # MSG_EDIT
             payload=payload,
         )
-        if not data or not data.get("payload"):
-            return {}
-        msg = data["payload"].get("message", {})
-        return {"payload": {"message": {"id": msg.get("id"), "chatId": msg.get("chatId")}}}
+        return data
 
     async def delete_message(
         self,
@@ -308,23 +319,42 @@ class BridgeMaxClient:
             for_me=False,
         )
 
+    async def chat_info(self, chat_id: int) -> ChatInfo | None:
+        for collection, kind in ((self.inner.chats, "CHAT"), (self.inner.channels, "CHANNEL"),
+                                 (self.inner.dialogs, "DIALOG")):
+            for chat in collection:
+                if chat.id == chat_id:
+                    actual = getattr(chat, "type", getattr(chat, "chat_type", kind))
+                    if actual != kind:
+                        return None
+                    return ChatInfo.from_metadata(kind, getattr(chat, "participants", None))
+        response = await self.invoke_method(int(Opcode.CHAT_INFO), {"chatIds": [chat_id]})
+        payload = response.get("payload") if isinstance(response, dict) else None
+        if not isinstance(payload, dict) or not isinstance(payload.get("chats"), list):
+            return None
+        matches = [chat for chat in payload["chats"] if isinstance(chat, dict) and chat.get("id") == chat_id]
+        if payload.get("error") or len(matches) != 1:
+            return None
+        chat = matches[0]
+        return ChatInfo.from_metadata(chat.get("type"), chat.get("participants"))
+
     async def get_users(self, user_ids: list[int]) -> list[Any]:
         """Resolve user info by IDs."""
         return await self.inner.get_users(user_ids)
 
-    async def add_reaction(self, chat_id: int, message_id: str, emoji: str) -> None:
+    async def add_reaction(self, chat_id: int, message_id: str, emoji: str) -> dict:
         """Add an emoji reaction to a MAX message."""
         # Bypass pymax.add_reaction which serializes messageId as string —
         # MAX server requires it as an integer (validation error otherwise).
-        await self.invoke_method(opcode=178, payload={  # MSG_REACTION
+        return await self.invoke_method(opcode=178, payload={  # MSG_REACTION
             "chatId": chat_id,
             "messageId": int(message_id),
             "reaction": {"id": emoji},
         })
 
-    async def remove_reaction(self, chat_id: int, message_id: str) -> None:
+    async def remove_reaction(self, chat_id: int, message_id: str) -> dict:
         """Remove our reaction from a MAX message."""
-        await self.invoke_method(opcode=179, payload={  # MSG_CANCEL_REACTION
+        return await self.invoke_method(opcode=179, payload={  # MSG_CANCEL_REACTION
             "chatId": chat_id,
             "messageId": int(message_id),
         })
