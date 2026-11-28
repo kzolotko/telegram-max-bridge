@@ -3,11 +3,11 @@ from contextlib import nullcontext
 
 from pyrogram import enums as tg_enums
 
-from ..bridge_state import BridgeState
-from ..config import ConfigLookup
+from .state import BridgeState
+from .routing import ConfigLookup
 from ..delivery import AlreadySubmitted, DeliveryFailed, DeliveryStatus, MissingTarget, PartialDelivery, UnconfirmedDelivery
 from ..max.client_pool import MaxClientPool
-from ..message_store import MessageStore
+from ..storage.messages import MessageStore
 from ..telegram.client_pool import TelegramClientPool
 from ..telegram.sender import TelegramSender
 from ..types import BridgeEvent

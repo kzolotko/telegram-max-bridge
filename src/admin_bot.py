@@ -20,14 +20,14 @@ from pyrogram import Client as PyrogramClient, enums, filters
 from pyrogram.handlers import MessageHandler
 from pyrogram.types import Message
 
-from .bridge_state import BridgeState
+from .bridge.state import BridgeState
 from .config import load_telegram_proxy, read_topology, save_topology, TopologyDocument
 from .log_buffer import LogRingBuffer
 from .max.bridge_client import BridgeMaxClient
 from .max.device_profile import app_version
 from .max.native_client import NativeMaxAuth
-from .max.session import MaxSession
-from .setup import _extract_max_user_id, parse_max_chat_id
+from .max.session import MaxSession, extract_max_user_id
+from .max.chats import parse_max_chat_id
 from .types import AppConfig
 
 log = logging.getLogger("bridge.admin")
@@ -290,7 +290,7 @@ class AdminBot:
 
         # TG pool
         tg_ok = tg_total = 0
-        for user_id in self.tg_pool._clients:
+        for user_id in self.tg_pool.get_all_user_ids():
             tg_total += 1
             c = self.tg_pool.get_client(user_id)
             if c and c.is_connected:
@@ -503,7 +503,7 @@ class AdminBot:
             else:
                 # Multiple users — ask what to remove
                 lines = [f"Bridge '{name}' has {len(bridge_users)} user(s):"]
-                lines.append(f"  1. Remove entire bridge")
+                lines.append("  1. Remove entire bridge")
                 for i, u in enumerate(bridge_users, 2):
                     lines.append(f"  {i}. Remove only user '{u}'")
                 conv.data["_name"] = name
@@ -682,8 +682,7 @@ class AdminBot:
                         # recovers from a dead token.
                         await asyncio.wait_for(test_client.connect_and_login(),
                                                timeout=SESSION_PROBE_TIMEOUT)
-                        uid = (test_client.inner.me.id if test_client.inner.me
-                               else session.load_user_id())
+                        uid = test_client.account_id or session.load_user_id()
                     finally:
                         try:
                             await test_client.disconnect()
@@ -711,7 +710,7 @@ class AdminBot:
             flow="auth_max", step="phone",
             data={"username": username},
         )
-        await message.reply_text(f"Enter phone number for MAX auth (e.g. +79991234567):")
+        await message.reply_text("Enter phone number for MAX auth (e.g. +79991234567):")
 
     async def _cmd_logoutmax(self, client: PyrogramClient, message: Message):
         parts = message.text.split(maxsplit=1)
@@ -751,7 +750,7 @@ class AdminBot:
                 await listener.stop()
             except Exception:
                 pass
-            self.max_pool._listeners.pop(listener.user.max_user_id, None)
+            self.max_pool.remove_listener(listener.user.max_user_id)
             try:
                 self.max_listeners.remove(listener)
             except ValueError:
@@ -829,7 +828,7 @@ class AdminBot:
             flow="auth_tg", step="phone",
             data={"username": username},
         )
-        await message.reply_text(f"Enter phone number for Telegram auth (e.g. +79991234567):")
+        await message.reply_text("Enter phone number for Telegram auth (e.g. +79991234567):")
 
     # ── System Commands ──────────────────────────────────────────────────────
 
@@ -917,22 +916,7 @@ class AdminBot:
         if not max_client:
             return False
         try:
-            chats = []
-            for chat in max_client.inner.chats:
-                chats.append({
-                    "id": chat.id,
-                    "title": chat.title or f"Chat {chat.id}",
-                    "type": "CHAT",
-                    "members": getattr(chat, "participants_count", None),
-                })
-            for ch in max_client.inner.channels:
-                chats.append({
-                    "id": ch.id,
-                    "title": ch.title or f"Channel {ch.id}",
-                    "type": "CHANNEL",
-                    "members": getattr(ch, "participants_count", None),
-                })
-            chats.sort(key=lambda c: c["title"].lower())
+            chats = max_client.available_groups()
             conv.data["_max_chats"] = chats
             return bool(chats)
         except Exception as e:
@@ -1528,7 +1512,7 @@ class AdminBot:
         """
         uid = message.from_user.id
         session = MaxSession(f"max_{username}", self.config.sessions_dir)
-        max_user_id = _extract_max_user_id(payload, session)
+        max_user_id = extract_max_user_id(payload, session)
         device_id = native.device_id
 
         # If no user_id in the auth payload, log in by token to discover it.
@@ -1539,7 +1523,7 @@ class AdminBot:
                 try:
                     login_resp = await login_native.login_by_token(login_token)
                     login_payload = login_resp.get("payload", {}) or {}
-                    max_user_id = _extract_max_user_id(login_payload, session)
+                    max_user_id = extract_max_user_id(login_payload, session)
                 finally:
                     await login_native.close()
             except Exception as e:

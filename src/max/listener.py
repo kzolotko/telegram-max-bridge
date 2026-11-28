@@ -6,8 +6,8 @@ from typing import Callable, Awaitable, Any
 from .bridge_client import BridgeMaxClient
 from ..bridge.formatting import max_elements_to_internal, prepend_text_fmt
 from ..bridge.mirror_tracker import MirrorTracker
-from ..delivery import DeliveryJournal
-from ..config import ConfigLookup
+from ..storage.journal import DeliveryJournal
+from ..bridge.routing import ConfigLookup
 from ..dedup import SeenIds
 from ..types import AppConfig, BridgeEvent, MediaInfo, UserMapping
 from .session import MaxSession
@@ -158,7 +158,7 @@ class MaxListener:
         client.set_raw_callback(received)
         try:
             await client.connect_and_login()
-            actual_id = getattr(client.inner.me, "id", None)
+            actual_id = client.account_id
             if actual_id is None:
                 raise RuntimeError("MAX login response has no account identity")
             if int(actual_id) != self._my_user_id:

@@ -14,11 +14,10 @@ Prerequisites:
 
 from __future__ import annotations
 
-import asyncio
 import os
 
 import pytest
-from pyrogram.types import InputMediaPhoto, InputMediaVideo, InputMediaDocument
+from pyrogram.types import InputMediaPhoto
 
 from .media_fixtures import make_test_png, make_test_video_mp4, save_temp_media
 

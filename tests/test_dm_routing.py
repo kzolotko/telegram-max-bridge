@@ -6,10 +6,11 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from src.bridge.mirror_tracker import MirrorTracker
-from src.config import ConfigLookup
-from src.delivery import DeliveryJournal, DeliveryStatus
-from src.dm_bridge import DmBridge
-from src.dm_store import DmStore
+from src.bridge.routing import ConfigLookup
+from src.delivery import DeliveryStatus
+from src.storage.journal import DeliveryJournal
+from src.bridge.dm import DmBridge
+from src.storage.dm import DmStore
 from src.max.bridge_client import BridgeMaxClient, ChatInfo
 from src.max.listener import MaxListener
 from src.types import AppConfig, BridgeEntry, MediaInfo, UserMapping
@@ -139,7 +140,7 @@ async def test_mismatched_max_login_drops_early_packets(users, monkeypatch):
     lst = listener(users)
     lst.client = None
     client = Mock()
-    client.inner.me.id = 999
+    client.account_id = 999
     client.disconnect = AsyncMock()
     async def login():
         await client.set_raw_callback.call_args.args[0](packet(999))
@@ -161,3 +162,17 @@ async def test_wrong_telegram_session_is_never_exposed_for_sending(users, monkey
     assert await pool.init([users[0]]) == []
     assert pool.get_client(11) is None
     client.stop.assert_awaited_once()
+
+
+async def test_group_catalog_excludes_dialogs_and_membership_uses_exact_id():
+    client = object.__new__(BridgeMaxClient)
+    channel = SimpleNamespace(id=12, title=None)
+    group = SimpleNamespace(id=7, title="Alpha", participants_count=3)
+    client._inner = SimpleNamespace(chats=[group], channels=[channel], dialogs=[SimpleNamespace(id=19)],
+                                    get_chats=AsyncMock(side_effect=[[channel], [group]]))
+    assert client.available_groups() == [
+        {"id": 7, "title": "Alpha", "type": "CHAT", "members": 3},
+        {"id": 12, "title": "Channel 12", "type": "CHANNEL", "members": None},
+    ]
+    assert await client.group_title(7) is None
+    assert await client.group_title(7) == "Alpha"

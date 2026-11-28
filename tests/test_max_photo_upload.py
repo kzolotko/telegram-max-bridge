@@ -7,7 +7,7 @@ import pytest
 from aiohttp import web
 
 from src.bridge.bridge import Bridge
-from src.config import ConfigLookup
+from src.bridge.routing import ConfigLookup
 from src.max.client_pool import MaxClientPool
 from src.max.media import upload_file_to_url, upload_photo_to_url
 from src.types import AppConfig, BridgeEntry, BridgeEvent, MediaInfo, UserMapping

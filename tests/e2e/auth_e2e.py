@@ -30,7 +30,7 @@ def _load_user_name(override: str | None = None) -> str:
     config_path = Path(__file__).resolve().parent / "e2e_config.yaml"
     if not config_path.exists():
         print(f"ERROR: {config_path} not found.")
-        print(f"Copy e2e_config.example.yaml → e2e_config.yaml and fill in the values.")
+        print("Copy e2e_config.example.yaml → e2e_config.yaml and fill in the values.")
         sys.exit(1)
 
     with open(config_path) as f:

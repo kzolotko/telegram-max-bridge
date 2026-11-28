@@ -47,3 +47,40 @@ class MaxSession:
             os.chmod(self.path, 0o600)
         except OSError:
             pass
+
+
+def extract_max_user_id(data: dict, max_session: MaxSession) -> int | None:
+    """Search for user_id across multiple known locations of a MAX API response.
+
+    MAX returns user_id in different places depending on the opcode and
+    server version: top-level, inside ``profile``, ``account``, ``me``,
+    or ``tokenAttrs.LOGIN``.
+    """
+    candidates: list[dict] = [data]
+    for sub_key in ("account", "profile", "user", "me"):
+        sub = data.get(sub_key)
+        if isinstance(sub, dict):
+            candidates.append(sub)
+    login_attrs = ((data.get("tokenAttrs") or {}).get("LOGIN")) or {}
+    if isinstance(login_attrs, dict):
+        candidates.append(login_attrs)
+
+    for obj in candidates:
+        for key in ("userId", "sn", "id"):
+            val = obj.get(key)
+            if val is not None:
+                try:
+                    uid = int(val)
+                    if uid > 0:
+                        return uid
+                except (ValueError, TypeError):
+                    pass
+
+    # Fall back to previously stored user_id in session (if it exists)
+    try:
+        stored = max_session.load_user_id()
+        if stored:
+            return stored
+    except FileNotFoundError:
+        pass
+    return None

@@ -85,7 +85,7 @@ async def test_DM02_reply_bot_to_max_dm(harness):
     assert bot_msg is not None, f"Bot did not forward DM (marker={marker1})"
 
     marker2 = harness.make_marker()
-    reply_msg = await harness.tg_bot_chat.send_reply(
+    await harness.tg_bot_chat.send_reply(
         f"Reply from TG {marker2}", reply_to=int(bot_msg.msg_id),
     )
 

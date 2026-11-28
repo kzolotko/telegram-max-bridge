@@ -10,7 +10,8 @@ from pymax.exceptions import Error as MaxError
 from pymax.files import File as PyMaxFile
 
 from .bridge_client import BridgeMaxClient
-from ..delivery import DeliveryFailed, DeliveryJournal, UnconfirmedDelivery
+from ..delivery import DeliveryFailed, UnconfirmedDelivery
+from ..storage.journal import DeliveryJournal
 from ..types import AppConfig, MediaInfo, UserMapping
 from .session import MaxSession
 from .media import (
@@ -115,37 +116,20 @@ class MaxClientPool:
         listener = self._listeners.get(max_user_id)
         return listener.client if listener else None
 
-    def get_any_client(self) -> BridgeMaxClient | None:
-        for listener in self._listeners.values():
-            if listener.client:
-                return listener.client
-        return None
+    def remove_listener(self, max_user_id: int) -> None:
+        self._listeners.pop(max_user_id, None)
 
     def get_all_user_ids(self) -> list[int]:
         return list(self._user_ids)
 
     # ── Client access ─────────────────────────────────────────────────────────
 
-    async def _get_live_client(self, max_user_id: int) -> BridgeMaxClient | None:
-        """Get the listener's client if it's connected, else None.
-
-        The pool does NOT reconnect — the listener's own _reconnect_loop
-        handles that.  The retry loop in each send method waits for the
-        listener to recover.
-        """
-        listener = self._listeners.get(max_user_id)
-        if not listener or not listener.client:
-            return None
-        if not listener.client.is_connected:
-            return None
-        return listener.client
-
     async def _ready_client(self, user_id: int | None) -> BridgeMaxClient:
         if user_id not in self._listeners:
             raise DeliveryFailed("No configured MAX account")
         for attempt in range(_CONNECTION_RETRIES + 1):
-            client = await self._get_live_client(user_id)
-            if client is not None:
+            client = self.get_client(user_id)
+            if client is not None and client.is_connected:
                 return client
             if attempt < _CONNECTION_RETRIES:
                 await asyncio.sleep(_LISTENER_RECONNECT_WAIT)
@@ -289,7 +273,3 @@ class MaxClientPool:
                                      cid=self._reserve_cid(chat_id, max_user_id)),
             chat_id,
         )
-
-    async def stop(self):
-        # Pool doesn't own clients — listeners handle lifecycle.
-        pass

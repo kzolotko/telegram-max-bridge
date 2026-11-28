@@ -10,7 +10,8 @@ from pathlib import Path
 
 from pyrogram import Client
 
-from .config import load_config, load_telegram_proxy, ConfigLookup
+from .config import load_config, load_telegram_proxy
+from .bridge.routing import ConfigLookup
 from .max.session import MaxSession
 from .max.native_client import NativeMaxAuth
 from .max.bridge_client import BridgeMaxClient
@@ -53,7 +54,7 @@ async def auth_max(session_name: str, sessions_dir: str):
             try:
                 client = BridgeMaxClient(token=login_token, device_id=device_id)
                 await client.connect_and_login()
-                print(f"  Verified: session is valid.")
+                print("  Verified: session is valid.")
                 await client.disconnect()
                 return
             except Exception as e:
@@ -64,7 +65,7 @@ async def auth_max(session_name: str, sessions_dir: str):
 
     client = NativeMaxAuth()
     await client.connect()
-    hello = await client.handshake()
+    await client.handshake()
 
     phone = input("  Enter phone number (e.g. +79991234567): ").strip()
 
@@ -119,15 +120,15 @@ async def main():
     for user in users:
         print(f"\n--- User: {user.name} ---")
 
-        print(f"  [Telegram]")
+        print("  [Telegram]")
         await auth_telegram(user.telegram_session, config.api_id, config.api_hash, sessions_dir)
 
-        print(f"  [MAX]")
+        print("  [MAX]")
         await auth_max(user.max_session, sessions_dir)
 
     print("\n" + "=" * 60)
     print("All accounts authenticated! Session files saved in:", sessions_dir)
-    print("You can now start the bridge: python -m src.main")
+    print("You can now start the bridge: python -m src")
     print("=" * 60)
 
 

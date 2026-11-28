@@ -13,7 +13,7 @@ import pytest
 
 from src.max.listener import MaxListener
 from src.types import AppConfig, BridgeEntry, UserMapping
-from src.config import ConfigLookup
+from src.bridge.routing import ConfigLookup
 
 
 class _FakeMirrorTracker:

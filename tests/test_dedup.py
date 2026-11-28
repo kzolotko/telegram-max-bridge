@@ -5,18 +5,17 @@ one text message seven times while the MTProto connection was degrading, and
 the bridge mirrored all seven copies into MAX.
 """
 
-import pytest
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from src.bridge.formatting import MIRROR_MARKER
-from src.bridge_state import BridgeState
+from src.bridge.state import BridgeState
 
 from src.dedup import SeenIds
 from src.telegram.listener import TelegramListener
 from src.types import AppConfig, BridgeEntry, UserMapping
-from src.config import ConfigLookup
+from src.bridge.routing import ConfigLookup
 
 
 # ── SeenIds ──────────────────────────────────────────────────────────────────

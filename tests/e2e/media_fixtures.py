@@ -9,7 +9,6 @@ from __future__ import annotations
 import struct
 import tempfile
 import zlib
-from pathlib import Path
 
 
 def make_test_png(width: int = 4, height: int = 4, r: int = 255, g: int = 0, b: int = 0) -> bytes:

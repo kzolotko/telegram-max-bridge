@@ -25,6 +25,9 @@ COPY src/ ./src/
 RUN mkdir -p /app/sessions && chown bridge:bridge /app/sessions
 VOLUME ["/app/sessions"]
 
+ARG BRIDGE_REVISION=unknown
+LABEL org.opencontainers.image.revision=$BRIDGE_REVISION
+
 USER bridge
 
 # Default: run the bridge. Override with docker compose run for setup/auth.

@@ -26,7 +26,6 @@ own packet parser with the same fix already applied directly in source.
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 from typing import Any
 

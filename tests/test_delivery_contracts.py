@@ -10,12 +10,12 @@ from pymax.exceptions import Error as MaxError
 
 from src.bridge.bridge import Bridge
 from src.bridge.mirror_tracker import MirrorTracker
-from src.bridge_state import BridgeState
-from src.config import ConfigLookup
+from src.bridge.state import BridgeState
+from src.bridge.routing import ConfigLookup
 from src.delivery import DeliveryFailed, DeliveryStatus, UnconfirmedDelivery
 from src.max.listener import MaxListener
 from src.max.client_pool import MaxClientPool
-from src.message_store import MessageStore
+from src.storage.messages import MessageStore
 from src.telegram.listener import TelegramListener
 from src.telegram.sender import TelegramSender
 from src.types import AppConfig, BridgeEntry, BridgeEvent, MediaInfo, UserMapping
@@ -87,7 +87,7 @@ async def test_definite_failure_can_be_retried(group, store):
     assert store.max_sender(-42, -222, "71") == 22
     delete = BridgeEvent("tg-to-max", entry, "unknown", "delete", delete_source_msg_id=17)
     client.delete_message.return_value = True
-    bridge.max_pool._listeners.pop(21)
+    bridge.max_pool.remove_listener(21)
     assert await bridge.handle_event(delete) == DeliveryStatus.CONFIRMED
     client.delete_message.assert_awaited_once_with(-222, [71])
 

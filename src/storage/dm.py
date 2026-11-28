@@ -17,7 +17,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 
-from .delivery import UnconfirmedDelivery
+from ..delivery import UnconfirmedDelivery
 
 log = logging.getLogger("bridge.dm_store")
 

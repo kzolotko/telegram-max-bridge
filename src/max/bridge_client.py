@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -318,6 +317,27 @@ class BridgeMaxClient:
             message_ids=message_ids,
             for_me=False,
         )
+
+    @property
+    def account_id(self) -> int | None:
+        return getattr(self.inner.me, "id", None)
+
+    def available_groups(self) -> list[dict]:
+        groups = []
+        for kind, collection in (("CHAT", self.inner.chats), ("CHANNEL", self.inner.channels)):
+            for chat in collection:
+                groups.append({
+                    "id": chat.id, "title": chat.title or f"{kind.title()} {chat.id}",
+                    "type": kind, "members": getattr(chat, "participants_count", None),
+                })
+        return sorted(groups, key=lambda group: group["title"].lower())
+
+    async def group_title(self, chat_id: int) -> str | None:
+        chats = await self.inner.get_chats([chat_id])
+        for chat in chats:
+            if chat.id == chat_id:
+                return chat.title or str(chat_id)
+        return None
 
     async def chat_info(self, chat_id: int) -> ChatInfo | None:
         for collection, kind in ((self.inner.chats, "CHAT"), (self.inner.channels, "CHANNEL"),

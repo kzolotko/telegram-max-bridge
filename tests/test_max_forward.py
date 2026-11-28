@@ -9,7 +9,7 @@ about ``REPLY`` links, so the envelope produced no event and no log line.
 
 import pytest
 
-from src.config import ConfigLookup
+from src.bridge.routing import ConfigLookup
 from src.max import listener as listener_mod
 from src.max.listener import MaxListener
 from src.types import AppConfig, BridgeEntry, UserMapping

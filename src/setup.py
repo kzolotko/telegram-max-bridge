@@ -26,7 +26,8 @@ from pyrogram.enums import ChatType
 
 from .max.native_client import NativeMaxAuth
 from .max.bridge_client import BridgeMaxClient
-from .max.session import MaxSession
+from .max.session import MaxSession, extract_max_user_id
+from .max.chats import parse_max_chat_id
 from .config import load_credentials, load_telegram_proxy, migrate_config, read_topology, save_topology, TopologyDocument
 
 
@@ -69,24 +70,6 @@ def print_section(title: str):
     print(f"\n{SEP}")
     print(title)
     print(SEP)
-
-
-def parse_max_chat_id(text: str) -> int:
-    """Extract MAX chat ID from a URL or raw number."""
-    text = text.strip()
-    # https://web.max.ru/#/chats/@chat/-72099000000001
-    m = re.search(r'/@chat/(-?\d+)', text)
-    if m:
-        return int(m.group(1))
-    # Plain large negative number
-    m = re.search(r'(-?\d{10,})', text)
-    if m:
-        return int(m.group(1))
-    raise ValueError(
-        f"Cannot parse MAX chat ID from: {text!r}\n"
-        f"  Expected a URL like https://web.max.ru/#/chats/@chat/-72099000000001\n"
-        f"  or a plain negative number like -72099000000001"
-    )
 
 
 # ── Config I/O ────────────────────────────────────────────────────────────────
@@ -160,113 +143,6 @@ async def setup_credentials():
 
 
 # ── User authentication ──────────────────────────────────────────────────────
-
-async def auth_one_user(
-    api_id: int,
-    api_hash: str,
-    sessions_dir: str,
-) -> dict:
-    """Authenticates one user for both TG and MAX. Returns user dict."""
-    print()
-    name = prompt("User name (latin letters/digits, used for session file names, e.g. alice)")
-    if not re.match(r'^[a-z0-9_]+$', name):
-        print("  ⚠️  Use only lowercase letters, digits and underscores.")
-        return await auth_one_user(api_id, api_hash, sessions_dir)
-
-    sessions_path = Path(sessions_dir)
-    sessions_path.mkdir(parents=True, exist_ok=True)
-
-    # ── Telegram ──────────────────────────────────────────────────────────────
-    print()
-    print(f"  [Telegram] Authenticating {name}...")
-    tg_session_name = f"tg_{name}"
-    tg_session_path = sessions_path / f"{tg_session_name}.session"
-
-    tg_client = Client(
-        name=tg_session_name,
-        api_id=api_id,
-        api_hash=api_hash,
-        workdir=sessions_dir,
-        proxy=load_telegram_proxy(),
-    )
-    if tg_session_path.exists():
-        print(f"  Telegram session already exists — verifying...")
-    else:
-        print("  Follow the prompts to authenticate your Telegram account:")
-
-    try:
-        await tg_client.start()
-        me = await tg_client.get_me()
-        telegram_user_id = me.id
-        print(f"  ✅ Telegram: @{me.username or me.first_name} (ID: {telegram_user_id})")
-    finally:
-        try:
-            await tg_client.stop()
-        except Exception:
-            pass
-
-    # ── MAX ───────────────────────────────────────────────────────────────────
-    print()
-    print(f"  [MAX] Authenticating {name}...")
-    max_session = MaxSession(f"max_{name}", sessions_dir)
-    max_user_id: int | None = None
-
-    if max_session.exists():
-        print(f"  MAX session already exists — verifying...")
-        max_client = None
-        try:
-            login_token = max_session.load()
-            device_id = max_session.load_device_id()
-            if not device_id:
-                raise RuntimeError("No device_id in session")
-            max_client = BridgeMaxClient(token=login_token, device_id=device_id)
-            await max_client.connect_and_login()
-            # Get user_id from PyMax (reliable) — session file may lack it
-            max_user_id = None
-            if max_client.inner.me is not None:
-                max_user_id = max_client.inner.me.id
-            if not max_user_id:
-                max_user_id = max_session.load_user_id()
-            # Update session with user_id if we found it
-            if max_user_id:
-                max_session.save(login_token, user_id=max_user_id, device_id=device_id)
-            print(f"  ✅ MAX: session valid (ID: {max_user_id})")
-        except Exception as e:
-            print(f"  ⚠️  MAX session verification failed: {e}")
-            print("  Options:")
-            print("    1. Keep existing session (skip re-auth, use it as-is)")
-            print("    2. Re-authenticate via phone+SMS")
-            choice = prompt("Choose [1/2]", default="1")
-            if choice == "2":
-                max_user_id = await _do_max_auth(name, sessions_dir)
-            else:
-                max_user_id = max_session.load_user_id()
-                print(f"  Using existing session. Stored user ID: {max_user_id}")
-        finally:
-            if max_client is not None:
-                try:
-                    await max_client.disconnect()
-                except Exception:
-                    pass
-    else:
-        max_user_id = await _do_max_auth(name, sessions_dir)
-
-    if not max_user_id:
-        print("  ⚠️  MAX user ID is required for bridge routing.")
-        max_user_id = prompt_int("Enter MAX user ID (numeric)")
-        # Ensure session has user_id for future runs.
-        if max_session.exists():
-            login_token = max_session.load()
-            device_id = max_session.load_device_id()
-            if device_id:
-                max_session.save(login_token, user_id=max_user_id, device_id=device_id)
-
-    return {
-        "name": name,
-        "telegram_user_id": telegram_user_id,
-        "max_user_id": int(max_user_id),
-    }
-
 
 async def _reauth_user(
     user: dict,
@@ -362,7 +238,7 @@ async def _do_max_auth(name: str, sessions_dir: str) -> int:
             )
 
         profile = account_data.get("profile", {})
-        max_user_id = _extract_max_user_id(account_data, max_session)
+        max_user_id = extract_max_user_id(account_data, max_session)
         client_device_id = client.device_id
 
         # MAX doesn't include userId in the sign_in (opcode 18) response —
@@ -385,7 +261,7 @@ async def _do_max_auth(name: str, sessions_dir: str) -> int:
                     login_resp = await login_native.login_by_token(login_token)
                     login_payload = login_resp.get("payload", {}) or {}
                     log.debug("login_by_token payload keys: %s", list(login_payload.keys()))
-                    max_user_id = _extract_max_user_id(login_payload, max_session)
+                    max_user_id = extract_max_user_id(login_payload, max_session)
                     if max_user_id:
                         log.debug("Got user_id via login_by_token: %s", max_user_id)
                 finally:
@@ -410,43 +286,6 @@ async def _do_max_auth(name: str, sessions_dir: str) -> int:
             await client.close()
         except Exception:
             pass
-
-
-def _extract_max_user_id(data: dict, max_session: MaxSession) -> int | None:
-    """Search for user_id across multiple known locations of a MAX API response.
-
-    MAX returns user_id in different places depending on the opcode and
-    server version: top-level, inside ``profile``, ``account``, ``me``,
-    or ``tokenAttrs.LOGIN``.
-    """
-    candidates: list[dict] = [data]
-    for sub_key in ("account", "profile", "user", "me"):
-        sub = data.get(sub_key)
-        if isinstance(sub, dict):
-            candidates.append(sub)
-    login_attrs = ((data.get("tokenAttrs") or {}).get("LOGIN")) or {}
-    if isinstance(login_attrs, dict):
-        candidates.append(login_attrs)
-
-    for obj in candidates:
-        for key in ("userId", "sn", "id"):
-            val = obj.get(key)
-            if val is not None:
-                try:
-                    uid = int(val)
-                    if uid > 0:
-                        return uid
-                except (ValueError, TypeError):
-                    pass
-
-    # Fall back to previously stored user_id in session (if it exists)
-    try:
-        stored = max_session.load_user_id()
-        if stored:
-            return stored
-    except FileNotFoundError:
-        pass
-    return None
 
 
 # ── Chat loading helpers ──────────────────────────────────────────────────────
@@ -512,24 +351,7 @@ async def _load_max_chats_for_user(
         max_client = BridgeMaxClient(token=login_token, device_id=device_id)
         await max_client.connect_and_login()
 
-        chats: list[dict] = []
-        for chat in max_client.inner.chats:
-            chats.append({
-                "id": chat.id,
-                "title": chat.title or f"Chat {chat.id}",
-                "type": "CHAT",
-                "members": chat.participants_count,
-            })
-        for ch in max_client.inner.channels:
-            chats.append({
-                "id": ch.id,
-                "title": ch.title or f"Channel {ch.id}",
-                "type": "CHANNEL",
-                "members": ch.participants_count,
-            })
-
-        chats.sort(key=lambda c: c["title"].lower())
-        return chats
+        return max_client.available_groups()
     except Exception as e:
         log.warning("Failed to load MAX chats for %s: %s", user_name, e)
         return []
@@ -599,10 +421,10 @@ async def _verify_max_membership(
         await max_client.connect_and_login()
 
         # Try to get chat info — will fail if user is not a member
-        chats = await max_client.inner.get_chats([chat_id])
+        title = await max_client.group_title(chat_id)
 
-        if chats:
-            print(f"  ✅ MAX: {user_name} is a member of '{chats[0].title}'")
+        if title is not None:
+            print(f"  ✅ MAX: {user_name} is a member of '{title}'")
             return True
         else:
             print(f"  ❌ MAX: {user_name} is NOT a member of chat {chat_id}")
@@ -849,7 +671,7 @@ async def _add_user_flow(api_id: int, api_hash: str, existing_users: list[dict])
         proxy=load_telegram_proxy(),
     )
     if tg_session_path.exists():
-        print(f"  Telegram session already exists — verifying...")
+        print("  Telegram session already exists — verifying...")
     else:
         print("  Follow the prompts to authenticate your Telegram account:")
 
@@ -871,7 +693,7 @@ async def _add_user_flow(api_id: int, api_hash: str, existing_users: list[dict])
     max_user_id: int | None = None
 
     if max_session.exists():
-        print(f"  MAX session already exists — verifying...")
+        print("  MAX session already exists — verifying...")
         max_client = None
         try:
             login_token = max_session.load()
@@ -880,9 +702,7 @@ async def _add_user_flow(api_id: int, api_hash: str, existing_users: list[dict])
                 raise RuntimeError("No device_id in session")
             max_client = BridgeMaxClient(token=login_token, device_id=device_id)
             await max_client.connect_and_login()
-            max_user_id = None
-            if max_client.inner.me is not None:
-                max_user_id = max_client.inner.me.id
+            max_user_id = max_client.account_id
             if not max_user_id:
                 max_user_id = max_session.load_user_id()
             if max_user_id:

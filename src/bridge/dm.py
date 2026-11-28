@@ -14,12 +14,13 @@ from pyrogram import Client, filters
 from pyrogram.types import Message
 from pyrogram.handlers import MessageHandler
 
-from .telegram.sender import TelegramSender
-from .delivery import AlreadySubmitted, DeliveryFailed, DeliveryJournal, DeliveryStatus, UnconfirmedDelivery
-from .dm_store import DmStore, DmContext
-from .max.client_pool import MaxClientPool
-from .bridge.mirror_tracker import MirrorTracker
-from .types import UserMapping, MediaInfo
+from ..telegram.sender import TelegramSender
+from ..delivery import AlreadySubmitted, DeliveryFailed, DeliveryStatus, UnconfirmedDelivery
+from ..storage.journal import DeliveryJournal
+from ..storage.dm import DmStore, DmContext
+from ..max.client_pool import MaxClientPool
+from .mirror_tracker import MirrorTracker
+from ..types import UserMapping, MediaInfo
 
 log = logging.getLogger("bridge.dm")
 
@@ -66,13 +67,6 @@ class DmBridge:
         log.info("DM bridge handlers registered: @%s (ID: %d) for users: %s",
                  me.username, me.id, user_names)
 
-    async def stop(self):
-        """No-op — bot lifecycle is managed externally."""
-        pass
-
-    def _resolve_user(self, recipient_max_user_id: int | None) -> UserMapping | None:
-        return self._by_max.get(recipient_max_user_id)
-
     # ── MAX DM → TG bot ─────────────────────────────────────────────────────
 
     async def handle_incoming(
@@ -89,7 +83,7 @@ class DmBridge:
         content_incomplete: bool = False,
         revision: int | None = None,
     ):
-        user = self._resolve_user(recipient_max_user_id)
+        user = self._by_max.get(recipient_max_user_id)
         if not user:
             log.warning("DM from %s: can't determine recipient (max_uid=%s)",
                         sender_name, recipient_max_user_id)

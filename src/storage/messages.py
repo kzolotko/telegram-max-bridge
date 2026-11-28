@@ -5,7 +5,7 @@ import time
 import asyncio
 from pathlib import Path
 
-from .delivery import DeliveryJournal
+from .journal import DeliveryJournal
 
 log = logging.getLogger("bridge.store")
 

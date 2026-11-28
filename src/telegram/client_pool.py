@@ -14,7 +14,6 @@ class TelegramClientPool:
     def __init__(self, config: AppConfig):
         self.config = config
         self._clients: dict[int, Client] = {}  # tg_user_id -> Client
-        self._user_ids: dict[str, int] = {}  # session_name -> tg_user_id
 
     async def init(self, users: list[UserMapping]) -> list[UserMapping]:
         """Initialize clients for all users. Returns list of successfully started users."""
@@ -43,7 +42,6 @@ class TelegramClientPool:
                     pass
                 continue
             self._clients[user.telegram_user_id] = client
-            self._user_ids[user.telegram_session] = me.id
             started.append(user)
             log.info("Started client for %s (@%s, ID: %d)", user.name, me.username, me.id)
         return started
@@ -51,14 +49,8 @@ class TelegramClientPool:
     def get_client(self, tg_user_id: int) -> Client | None:
         return self._clients.get(tg_user_id)
 
-    def get_any_client(self) -> Client | None:
-        """Get any available client (for fallback operations)."""
-        for client in self._clients.values():
-            return client
-        return None
-
     def get_all_user_ids(self) -> list[int]:
-        return list(self._user_ids.values())
+        return list(self._clients)
 
     async def stop(self):
         for client in self._clients.values():

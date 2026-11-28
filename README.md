@@ -228,7 +228,7 @@ Docker Compose уже настроен для production:
 | `security_opt` | `no-new-privileges` | Security hardening |
 | `TZ` | `Europe/Moscow` | Корректные timestamps |
 
-**Health check**: бридж пишет timestamp в `sessions/.healthcheck` каждые 2 минуты и шлёт реальный PING серверу MAX для проверки. Docker проверяет, что файл не старше 10 минут. Если event loop завис — контейнер перезапускается. Дополнительно, встроенный ping-watchdog принудительно переподключает MAX при 3+ неудачных пингах подряд (обнаружение «полумёртвых» соединений за ~90 сек вместо 15+ мин).
+**Проверка работоспособности.** Мост обновляет `sessions/.healthcheck` примерно каждые две минуты. Docker помечает контейнер как `unhealthy`, если отметка старше десяти минут. Политика `restart: unless-stopped` перезапускает завершившийся процесс. Фоновая проверка MAX отдельно отправляет PING и восстанавливает соединение. В режиме одного админ-бота heartbeat тоже обновляется. Для проверки пересылки используйте подтверждения платформы из журнала доставки.
 
 **Dockerfile**: multi-stage build — gcc используется только для компиляции tgcrypto, в финальный образ не попадает.
 
@@ -287,28 +287,35 @@ sudo docker compose logs -f --tail=100 bridge
 sudo docker ps --filter name=telegram-max-bridge
 ```
 
-**Выкладка кода — с рабочей машины через rsync.** У сервера нет доступа к GitHub
-(ни host key, ни ключа для `git@github.com`), поэтому `git pull` там не работает.
-Каталог остаётся полноценным git-checkout'ом, просто обновляется извне:
+**Обновление существующего сервера.** Используйте снимок проверенного коммита. Каталоги `config/` и `sessions/`, серверный `.env` и `.git` принадлежат хосту. Верхний уровень проекта синхронизируется без удаления. Устаревшие модули удаляются только внутри `src/` после сверки с предыдущей версией.
+
+На рабочей машине подготовьте релиз. Для промежуточного каталога на сервере используйте пустой каталог с правами 0700.
 
 ```bash
-# из корня репозитория на рабочей машине
-rsync -az --delete \
-  --exclude 'sessions/' \
-  --exclude 'config/config.yaml' \
-  --exclude 'config/credentials.yaml' \
-  --exclude 'config/e2e_config.yaml' \
-  --exclude '__pycache__/' --exclude '.pytest_cache/' \
-  --exclude '.DS_Store' --exclude '.venv/' --exclude '.claude/' \
-  ./ kzolotko@158.160.255.51:/opt/telegram-max-bridge/
-
-ssh kzolotko@158.160.255.51 'cd /opt/telegram-max-bridge && \
-  sudo docker compose -f docker-compose.yml -f docker-compose.server.yml up -d --build'
+rev=$(git rev-parse HEAD)
+stage=$(mktemp -d)
+git archive "$rev" | tar -x -C "$stage"
+rsync -az "$stage/" "$host:$remote_stage/"
 ```
 
-Исключения обязательны: без них rsync затрёт серверные сессии и конфиг.
-Если понадобится `git pull` на сервере — завести deploy key в GitHub и добавить
-`github.com` в `known_hosts`.
+Перед переключением сохраните ID и тег работающего образа, исходники и файлы Compose. В промежуточном каталоге соберите образ с меткой коммита. Сборка не требует остановки рабочего моста.
+
+```bash
+sudo docker tag "$(sudo docker inspect -f '{{.Image}}' telegram-max-bridge)" "telegram-max-bridge:before-$rev"
+sudo docker compose -f docker-compose.yml -f docker-compose.server.yml build --build-arg "BRIDGE_REVISION=$rev" bridge
+```
+
+Проверьте чтение рабочего конфига и миграцию **копии** `bridge.db` новым образом с `--network none`. Для снимка работающей SQLite используйте команду SQLite `.backup` или Python `Connection.backup()`. Во время переключения остановите прежний контейнер и сохраните окончательную копию `config/` и `sessions/` в закрытом каталоге вне проекта. Скопируйте проверенный релиз из промежуточного каталога в `/opt/telegram-max-bridge`, затем в этом каталоге выполните:
+
+```bash
+sudo docker compose -f docker-compose.yml -f docker-compose.server.yml up -d --no-build --pull never bridge
+sudo docker inspect -f '{{.State.Health.Status}} {{.RestartCount}}' telegram-max-bridge
+sudo docker image inspect telegram-max-bridge -f '{{index .Config.Labels "org.opencontainers.image.revision"}}'
+```
+
+Сверьте метку с коммитом, количество подключённых аккаунтов и ошибки запуска. Для проверки обычного трафика считайте записи по направлениям и статусам в таблице `delivery_attempt`. Запись `confirmed` показывает подтверждение платформы. При отсутствии событий с момента запуска фактическая пересылка за этот интервал остаётся непроверенной.
+
+Для отката остановите новый контейнер и сохраните его базу со вспомогательными файлами WAL/SHM отдельно. Верните исходники, Compose и тег прежнего образа. При несовместимой схеме восстановите предмиграционную `bridge.db` вместе с её WAL/SHM из одного остановленного снимка. Запустите Compose с `--no-build --pull never`. Такой откат возвращает связи сообщений к моменту снимка. Действующие файлы авторизации и текущие настройки сохраняйте, если они исправны.
 
 > ⚠️ **Никогда не запускать бридж в двух местах одновременно.** Одна и та же
 > Pyrogram-сессия, используемая с двух адресов, получает `AUTH_KEY_DUPLICATED`, и
@@ -439,26 +446,34 @@ bridges:
 ```
 src/
 ├── main.py              # Точка входа, инициализация, health check heartbeat
-├── config.py            # Загрузка config/credentials.yaml + config/config.yaml, ConfigLookup
+├── config.py            # Загрузка config/credentials.yaml + config/config.yaml, проверка и атомарная запись
 ├── types.py             # Датаклассы: AppConfig, BridgeEntry, UserMapping, BridgeEvent, MediaInfo
 ├── auth.py              # Интерактивная авторизация аккаунтов (по конфигу)
 ├── setup.py             # Интерактивный мастер настройки (credentials + users + bridges)
-├── message_store.py     # SQLite-backed маппинг ID сообщений (TTL 24h, periodic VACUUM)
-├── delivery.py          # Результаты отправки и журнал попыток в SQLite
-├── dm_bridge.py         # Личные сообщения MAX ↔ Telegram-бот. Ответы адресуются по контексту переписки
-├── dm_store.py          # Маппинг bot_msg_id → MAX DM контекст (для reply routing)
-├── admin_bot.py         # Telegram-бот удалённого управления (status, config, auth, pause)
-├── bridge_state.py      # Глобальная/per-bridge пауза пересылки
-├── log_buffer.py        # In-memory ring buffer логов (для /logs в admin bot)
+├── delivery.py          # Статусы и ошибки отправки, общие для обеих платформ
+├── admin_bot.py         # Администрирование через Telegram
+├── log_buffer.py        # Последние записи для команды /logs
+├── dedup.py             # Подавление повторной обработки входящих событий
+├── storage/
+│   ├── messages.py      # SQLite, связи групповых сообщений и срок хранения
+│   ├── dm.py            # Связи сообщений личного бота с диалогами MAX
+│   └── journal.py       # Попытки отправки и метки исходящих сообщений MAX
 ├── bridge/
-│   ├── bridge.py        # Роутинг событий, sender matching, отправка зеркал
-│   ├── mirror_tracker.py# Трекер ID зеркал (защита от эхо-петель)
-│   └── formatting.py    # Конвертация форматирования TG ↔ MAX, MIRROR_MARKER
+│   ├── routing.py       # Выбор маршрута по чату и аккаунту
+│   ├── bridge.py        # Пересылка событий между группами
+│   ├── dm.py            # Личные диалоги MAX и ответы через Telegram-бота
+│   ├── state.py         # Паузы и последние подтверждения групповых операций
+│   ├── mirror_tracker.py# Подавление эха
+│   └── formatting.py    # Преобразование разметки и метки копий
 ├── telegram/
 │   ├── listener.py      # Pyrogram MTProto: слушает TG-группу, album buffering, reactions
 │   ├── sender.py        # Отправка в Telegram и проверка подтверждений для групп и личных сообщений
 │   └── client_pool.py   # Пул Pyrogram-клиентов, по одному на пользователя
 └── max/
+    ├── chats.py         # Разбор ID и ссылок на MAX-чаты для CLI и админ-бота
+    ├── device_profile.py# Профиль устройства для авторизации и рабочих сессий
+    ├── reauth.py        # Отдельная процедура повторной авторизации
+    ├── video_probe.py   # Диагностика видео при VIDEO_PROBE=1
     ├── native_client.py # Нативный TCP/SSL клиент (авторизация)
     ├── bridge_client.py # Обёртка SocketMaxClient для бриджа (реакции через raw opcodes)
     ├── listener.py      # Queue-based listener: recv → asyncio.Queue → worker task + DM detection

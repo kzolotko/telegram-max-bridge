@@ -10,9 +10,9 @@ from pyrogram.raw.types import UpdateMessageReactions, PeerChannel, PeerChat, Re
 
 from ..bridge.formatting import MIRROR_MARKER, split_echo_marker, tg_entities_to_internal
 from ..bridge.mirror_tracker import MirrorTracker
-from ..config import ConfigLookup
-from ..bridge_state import BridgeState
-from ..message_store import MessageStore
+from ..bridge.routing import ConfigLookup
+from ..bridge.state import BridgeState
+from ..storage.messages import MessageStore
 from ..dedup import SeenIds
 from ..types import AppConfig, BridgeEvent, MediaInfo, UserMapping
 

@@ -11,18 +11,19 @@ import time
 
 from pyrogram import Client as PyrogramClient
 
-from .config import load_config, load_telegram_proxy, ConfigLookup
-from .message_store import MessageStore
+from .config import load_config, load_telegram_proxy
+from .bridge.routing import ConfigLookup
+from .storage.messages import MessageStore
 from .bridge.mirror_tracker import MirrorTracker
 from .bridge.bridge import Bridge
-from .bridge_state import BridgeState
+from .bridge.state import BridgeState
 from .log_buffer import LogRingBuffer
 from .telegram.client_pool import TelegramClientPool
 from .telegram.listener import TelegramListener
 from .max.client_pool import MaxClientPool
 from .max.listener import MaxListener
-from .dm_bridge import DmBridge
-from .dm_store import DmStore
+from .bridge.dm import DmBridge
+from .storage.dm import DmStore
 from .admin_bot import AdminBot
 
 log = logging.getLogger("bridge")
@@ -118,7 +119,6 @@ async def _run_admin_only(config, bridge_state, tg_pool, max_pool, log_buffer,
 
     await admin_bot.stop()
     await tg_pool.stop()
-    await max_pool.stop()
     message_store.stop()
     log.info("Stopped (degraded mode).")
     return admin_bot.restart_requested
@@ -386,14 +386,12 @@ async def main(is_restart: bool = False):
     if admin_bot:
         await admin_bot.stop()
     if dm_bridge:
-        await dm_bridge.stop()
         dm_store.stop()
     for listener in tg_listeners:
         await listener.stop()
     for listener in max_listeners:
         await listener.stop()
     await tg_pool.stop()
-    await max_pool.stop()
     if bot_client:
         try:
             await bot_client.stop()

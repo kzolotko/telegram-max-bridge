@@ -6,7 +6,6 @@ Tests named test_E01_*, etc., corresponding to cases in TEST_CASES.md.
 
 from __future__ import annotations
 
-import asyncio
 
 import pytest
 

@@ -260,11 +260,6 @@ def internal_to_tg_html(text: str, entities: list[dict] | None) -> str:
 
 # ── Sender name prefix ───────────────────────────────────────────────────────
 
-def prepend_sender_name(name: str, text: str) -> str:
-    """Legacy helper — plain text only."""
-    return f"[{name}]: {text}"
-
-
 def prepend_text_fmt(
     prefix: str,
     text: str,
