@@ -40,6 +40,7 @@ class TelegramListener:
         bot_user_id: int | None = None,
         message_store: MessageStore | None = None,
         bridge_state: BridgeState | None = None,
+        history_pauses: dict[int, float] | None = None,
     ):
         self.config = config
         self.lookup = lookup
@@ -50,6 +51,7 @@ class TelegramListener:
         self._bot_user_id: int | None = bot_user_id
         self._store = message_store
         self._state = bridge_state
+        self._history_pauses = history_pauses if history_pauses is not None else {}
         self._history_task: asyncio.Task | None = None
         # Duplicate suppression: Telegram redelivers unacknowledged updates
         # when the connection degrades and Pyrogram dispatches every copy,
@@ -106,7 +108,10 @@ class TelegramListener:
         while True:
             await asyncio.sleep(interval)
             interval = 30
+            account = self.user.telegram_user_id
             for chat_id in chat_ids:
+                if self._history_pauses.get(account, 0) > time.monotonic():
+                    break
                 try:
                     newest = await self._check_history(chat_id, cursors.get(chat_id, 0), started_at)
                     if chat_id not in cursors:
@@ -114,6 +119,8 @@ class TelegramListener:
                     cursors[chat_id] = newest
                 except FloodWait as exc:
                     interval = max(interval, exc.value)
+                    self._history_pauses[account] = max(self._history_pauses.get(account, 0),
+                                                        time.monotonic() + exc.value)
                     break
                 except Exception as exc:
                     log.warning("Telegram history check failed: chat=%s error=%s", chat_id, type(exc).__name__)

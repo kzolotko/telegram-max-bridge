@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+import pytest_asyncio
 from pymax.exceptions import Error as MaxError
 
 from src.bridge.bridge import Bridge
@@ -25,7 +26,8 @@ def receipt(mid, chat=-42):
     return SimpleNamespace(id=mid, chat=SimpleNamespace(id=chat))
 
 
-@pytest.fixture
+# Restart and fixture cleanup must use the same loop as the test.
+@pytest_asyncio.fixture(loop_scope="function")
 async def store(tmp_path):
     db = MessageStore(str(tmp_path / "bridge.db"))
     db.start()

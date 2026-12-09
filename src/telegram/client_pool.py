@@ -13,6 +13,7 @@ class TelegramClientPool:
 
     def __init__(self, config: AppConfig):
         self.config = config
+        self.history_pauses: dict[int, float] = {}  # monotonic FloodWait deadlines
         self._clients: dict[int, Client] = {}  # tg_user_id -> Client
 
     async def init(self, users: list[UserMapping]) -> list[UserMapping]:

@@ -25,6 +25,7 @@ from .max.listener import MaxListener
 from .bridge.dm import DmBridge
 from .storage.dm import DmStore
 from .admin_bot import AdminBot
+from .health import HealthMonitor
 
 log = logging.getLogger("bridge")
 
@@ -49,79 +50,43 @@ def setup_logging() -> LogRingBuffer:
     return log_buffer
 
 
-async def _run_admin_only(config, bridge_state, tg_pool, max_pool, log_buffer,
-                          message_store, start_time) -> bool:
-    """Degraded startup: no usable users, but admin_bot is configured.
-
-    Bring up ONLY the admin bot so the operator can re-authenticate an account
-    via /authmax (then /restart into full mode).  Without this, logging out the
-    last MAX user would brick the bridge — normal startup raises
-    'No users initialized' before the admin bot is ever started, so there is no
-    in-Telegram path back.  Returns True if /restart was requested.
-    """
-    log.warning(
-        "No users available — starting in DEGRADED mode (admin bot only). "
-        "Use /authmax <user> to re-authenticate, then /restart."
-    )
-    admin_bot = AdminBot(
-        config=config,
-        bridge_state=bridge_state,
-        tg_pool=tg_pool,
-        max_pool=max_pool,
-        tg_listeners=[],
-        max_listeners=[],
-        log_buffer=log_buffer,
-        start_time=start_time,
-    )
-
-    shutdown_event = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, shutdown_event.set)
-
-    await admin_bot.start(shutdown_event=shutdown_event)
-    log.warning("Admin bot: enabled (DEGRADED mode — no active bridges)")
-    try:
-        await admin_bot.notify_admins(
-            "⚠️ Bridge started in DEGRADED mode: no MAX accounts authenticated.\n"
-            "Use /authmax <user> to re-authenticate, then /restart."
-        )
-    except Exception:
-        pass
-
-    # Heartbeat so the Docker healthcheck keeps the container 'healthy'.
+async def _supervise(config, tg_pool, max_pool, message_store, shutdown_event,
+                     admin_bot, bot_client=None, startup_message=None):
+    """Heartbeat, probes and admin startup have independent lifetimes."""
     health_file = os.path.join(config.sessions_dir, ".healthcheck")
+    monitor = HealthMonitor(config, tg_pool, max_pool, admin_bot,
+                            message_store.connection, bot_client)
 
-    async def _heartbeat():
+    async def start_admin():
+        admin_bot.health = monitor
+        await admin_bot.start(shutdown_event=shutdown_event)
+        if startup_message:
+            await admin_bot.notify_admins(startup_message)
+
+    tasks = [asyncio.create_task(monitor.run())]
+    if admin_bot:
+        tasks.append(asyncio.create_task(start_admin()))
+    try:
         while not shutdown_event.is_set():
             try:
                 with open(health_file, "w") as f:
                     f.write(str(time.time()))
             except OSError:
-                pass
+                log.warning("Failed to write healthcheck file")
             try:
                 await asyncio.wait_for(shutdown_event.wait(), timeout=120)
             except asyncio.TimeoutError:
                 pass
-
-    hb_task = asyncio.create_task(_heartbeat())
-
-    await shutdown_event.wait()
-    hb_task.cancel()
-    try:
-        await hb_task
-    except asyncio.CancelledError:
-        pass
-    try:
-        os.remove(health_file)
-    except OSError:
-        pass
-
-    await admin_bot.stop()
-    await tg_pool.stop()
-    message_store.stop()
-    log.info("Stopped (degraded mode).")
-    return admin_bot.restart_requested
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            os.remove(health_file)
+        except OSError:
+            pass
+        if admin_bot:
+            await admin_bot.stop()
 
 
 async def main(is_restart: bool = False):
@@ -159,15 +124,21 @@ async def main(is_restart: bool = False):
             ", ".join(sorted(skipped)),
         )
     users = [u for u in users if u.name in ok_names]
+    shutdown_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, shutdown_event.set)
+
     if not users:
-        if config.admin_bot:
-            # Degraded mode: keep the admin bot reachable so the operator can
-            # /authmax a MAX account and /restart, instead of bricking the bridge.
-            return await _run_admin_only(
-                config, bridge_state, tg_pool, max_pool, log_buffer,
-                message_store, start_time,
-            )
-        raise RuntimeError("No users initialized successfully — cannot start bridge.")
+        if not config.admin_bot:
+            raise RuntimeError("No users initialized successfully — cannot start bridge.")
+        log.warning("Starting in degraded mode (admin bot only)")
+        admin_bot = AdminBot(config, bridge_state, tg_pool, max_pool, [], [],
+                             log_buffer, start_time)
+        await _supervise(config, tg_pool, max_pool, message_store, shutdown_event, admin_bot)
+        await tg_pool.stop()
+        message_store.stop()
+        return admin_bot.restart_requested
 
     # ── Optional bot client (shared by DM bridge + group forwarding) ──────
     bot_client = None
@@ -229,7 +200,7 @@ async def main(is_restart: bool = False):
             log.info("  Peer cache miss for %d chat(s), loading all dialogs...", len(failed))
             async for _ in client.get_dialogs():
                 pass
-        user_name = next(u.name for u in users if u.telegram_user_id == tg_user_id)
+        user_name = next(u.name for u in tg_ok if u.telegram_user_id == tg_user_id)
         log.info("  %s: resolved %d configured chat(s)", user_name, len(chat_ids))
 
     log.info("Starting Telegram listeners...")
@@ -238,7 +209,8 @@ async def main(is_restart: bool = False):
         client = tg_pool.get_client(user.telegram_user_id)
         listener = TelegramListener(config, lookup, mirror_tracker, bridge.handle_event,
                                     client, user, bot_user_id=bot_user_id,
-                                    message_store=message_store, bridge_state=bridge_state)
+                                    message_store=message_store, bridge_state=bridge_state,
+                                    history_pauses=tg_pool.history_pauses)
         await listener.start()
         tg_listeners.append(listener)
 
@@ -303,88 +275,14 @@ async def main(is_restart: bool = False):
             start_time=start_time,
         )
 
-    shutdown_event = asyncio.Event()
-
-    def _shutdown():
-        log.info("Shutting down...")
-        shutdown_event.set()
-
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, _shutdown)
-
-    if admin_bot:
-        await admin_bot.start(shutdown_event=shutdown_event)
-        log.info("Admin bot: enabled")
-        elapsed = time.monotonic() - start_time
-        bridge_count = len({e.name for e in config.bridges})
-        user_count = len(users)
-        label = "Restarted" if is_restart else "Started"
-        await admin_bot.notify_admins(
-            f"✅ Bridge {label.lower()} in {elapsed:.1f}s\n"
-            f"  {bridge_count} bridge(s), {user_count} user(s)"
-        )
-
-        # A token MAX rejected for good is only recoverable via /authmax, so
-        # the admins must hear about it.  Listeners start before the bot, so
-        # report rejections that already happened, and route later ones
-        # (from the reconnect loop) as they occur.
-        async def _on_auth_failure(listener, text):
-            await admin_bot.notify_admins(text)
-
-        for listener in max_listeners:
-            listener.on_auth_failure = _on_auth_failure
-            if listener.auth_failed:
-                await admin_bot.notify_admins(listener.auth_failure_message())
-
-    # Periodic health check — log connection status every 5 minutes
-    # and write heartbeat file for Docker healthcheck
-    health_file = os.path.join(config.sessions_dir, ".healthcheck")
-
-    def _write_heartbeat():
-        try:
-            with open(health_file, "w") as f:
-                f.write(str(time.time()))
-        except OSError:
-            log.warning("Failed to write healthcheck file")
-
-    async def _health_loop():
-        _write_heartbeat()  # initial heartbeat on startup
-        while not shutdown_event.is_set():
-            try:
-                await asyncio.wait_for(shutdown_event.wait(), timeout=120)
-                break  # shutdown signalled
-            except asyncio.TimeoutError:
-                pass
-            # Log MAX connection status (one connection per user, owned by listener)
-            for listener in max_listeners:
-                client = listener.client
-                if listener.auth_failed:
-                    status = (f"TOKEN REJECTED ({listener.auth_failed}) — "
-                              f"run /authmax {listener.user.name}, then /restart")
-                elif not client or not client.is_connected:
-                    status = "DISCONNECTED"
-                else:
-                    pong = await client.ping(timeout=5.0)
-                    status = "connected" if pong else "connected (ping failed)"
-                log.info("Health: MAX %s — %s", listener.user.name, status)
-            _write_heartbeat()
-
-    health_task = asyncio.create_task(_health_loop())
-
-    await shutdown_event.wait()
-    health_task.cancel()
-    try:
-        await health_task
-    except asyncio.CancelledError:
-        pass
-    try:
-        os.remove(health_file)
-    except OSError:
-        pass
-
-    if admin_bot:
-        await admin_bot.stop()
+    # Permanent MAX login failures also go through the incident queue. An
+    # immediate callback would bypass retries and duplicate the outage alert.
+    label = "перезапущен" if is_restart else "запущен"
+    bridge_count = len({e.name for e in config.bridges})
+    await _supervise(
+        config, tg_pool, max_pool, message_store, shutdown_event, admin_bot, bot_client,
+        f"Мост {label}. Мостов: {bridge_count}, пользователей: {len(users)}.",
+    )
     if dm_bridge:
         dm_store.stop()
     for listener in tg_listeners:

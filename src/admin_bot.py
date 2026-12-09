@@ -17,6 +17,7 @@ from typing import Any
 
 import yaml
 from pyrogram import Client as PyrogramClient, enums, filters
+from pyrogram.errors import FloodWait
 from pyrogram.handlers import MessageHandler
 from pyrogram.types import Message
 
@@ -28,6 +29,7 @@ from .max.device_profile import app_version
 from .max.native_client import NativeMaxAuth
 from .max.session import MaxSession, extract_max_user_id
 from .max.chats import parse_max_chat_id
+from .telegram.sender import TelegramSender
 from .types import AppConfig
 
 log = logging.getLogger("bridge.admin")
@@ -77,6 +79,9 @@ class AdminBot:
         self._conversations: dict[int, ConversationState] = {}
         self._shutdown_event = None  # set from main.py for /restart
         self.restart_requested = False
+        self.ready = False
+        self._send_after = 0.0
+        self.health = None
 
         self.bot = PyrogramClient(
             name="admin_bot",
@@ -87,8 +92,7 @@ class AdminBot:
             proxy=load_telegram_proxy(),
         )
 
-    async def start(self, shutdown_event=None):
-        self._shutdown_event = shutdown_event
+    def _register_handlers(self):
         admin_filter = filters.user(list(self._admin_ids)) & filters.private
 
         commands = [
@@ -131,9 +135,24 @@ class AdminBot:
         # silent /authmax could not be diagnosed from the logs at all.
         self.bot.add_handler(MessageHandler(self._trace_incoming), group=-1)
 
-        await self.bot.start()
-        me = await self.bot.get_me()
-        log.info("Admin bot started: @%s (ID: %d)", me.username, me.id)
+    async def start(self, shutdown_event=None):
+        self._shutdown_event = shutdown_event
+        self._register_handlers()
+        delay = 60
+        while True:
+            try:
+                await asyncio.wait_for(self.bot.start(), timeout=45)
+            except Exception as exc:
+                if isinstance(exc, FloodWait):
+                    delay = max(delay, exc.value)
+                log.warning("Admin bot unavailable, retry in %ds", delay)
+                await self._disconnect()
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 900)
+            else:
+                self.ready = True
+                log.info("Admin bot started")
+                return
 
     @staticmethod
     def _describe(message: Message) -> str:
@@ -162,23 +181,41 @@ class AdminBot:
         else:
             log.info("Admin bot: received from %s: %s", uid, what)
 
+    async def notify_one(self, uid: int, text: str) -> bool:
+        """Only a receipt for this admin's private chat confirms submission."""
+        if uid not in self._admin_ids or not self.ready or time.monotonic() < self._send_after:
+            return False
+        try:
+            await TelegramSender(self.bot, uid).text(text, parse_mode=enums.ParseMode.DISABLED)
+        except Exception as exc:
+            # TelegramSender keeps the original RPC error as its cause.
+            if isinstance(exc.__cause__, FloodWait):
+                self._send_after = time.monotonic() + exc.__cause__.value
+            return False
+        return True
+
     async def notify_admins(self, text: str):
-        """Send a message to all admin users."""
+        """Best-effort startup announcement. Incident receipts are per admin."""
         for uid in self._admin_ids:
-            try:
-                await self.bot.send_message(chat_id=uid, text=text)
-            except Exception as e:
-                log.warning("Failed to notify admin %s: %s", uid, e)
+            if not await self.notify_one(uid, text):
+                log.warning("Admin notification unconfirmed")
+
+    async def _disconnect(self):
+        try:
+            if self.bot.is_initialized:
+                await self.bot.stop()
+            elif self.bot.is_connected:
+                await self.bot.disconnect()
+        except Exception:
+            log.warning("Admin bot shutdown incomplete")
 
     async def stop(self):
         # Clean up active conversations
         for uid, conv in list(self._conversations.items()):
             await self._cleanup_conversation(conv)
         self._conversations.clear()
-        try:
-            await self.bot.stop()
-        except Exception:
-            pass
+        self.ready = False
+        await self._disconnect()
 
     async def _cleanup_conversation(self, conv: ConversationState):
         if conv.client:
@@ -287,6 +324,9 @@ class AdminBot:
 
     async def _cmd_status(self, client: PyrogramClient, message: Message):
         lines = [f"Uptime: {self._format_uptime()}"]
+
+        if self.health:
+            lines.append(self.health.status)
 
         # TG pool
         tg_ok = tg_total = 0
@@ -738,7 +778,7 @@ class AdminBot:
         #    then stop the listener so its reconnect loop can't revive the
         #    now-dead token, and unregister it from the pool.
         listener = next(
-            (l for l in self.max_listeners if l.user.name == username), None
+            (item for item in self.max_listeners if item.user.name == username), None
         )
         if listener is not None:
             try:
