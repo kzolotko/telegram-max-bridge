@@ -197,8 +197,10 @@ class AdminBot:
     async def notify_admins(self, text: str):
         """Best-effort startup announcement. Incident receipts are per admin."""
         for uid in self._admin_ids:
-            if not await self.notify_one(uid, text):
-                log.warning("Admin notification unconfirmed")
+            if await self.notify_one(uid, text):
+                log.info("Admin startup notification confirmed")
+            else:
+                log.warning("Admin startup notification unconfirmed")
 
     async def _disconnect(self):
         try:
