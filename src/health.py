@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import time
+from functools import partial
 
 from pyrogram.errors import FloodWait
 
@@ -75,23 +76,28 @@ class HealthMonitor:
             for chat in chats or [None]:
                 key = f"{tg_id}/{chat}"
                 yield ("Telegram", key, BOTH if chat is not None else TO_TG,
-                       self._check_telegram(client, tg_id, chat))
+                       partial(self._check_telegram, client, tg_id, chat))
 
             # main does not start a MAX listener when Telegram initialization
             # failed. Don't blame MAX or declare a recovery without a probe.
             skipped = client is None and max_id in valid_max
             yield ("MAX", str(max_id), BOTH if chats or config.bot_bridge else TO_MAX,
-                   _max(self.max, max_id, skipped))
+                   partial(_max, self.max, max_id, skipped))
 
         if self.bot:
             account = self.bot.me.id
             yield ("Telegram", "bridge_bot", BOTH,
-                   self._check_telegram(self.bot, account))
+                   partial(self._check_telegram, self.bot, account))
 
     async def check(self):
         checks = list(self._checks())
+        async def run_probe(probe):
+            # Build the coroutine only once its task starts, so an immediate
+            # shutdown cannot leave a pre-created, unawaited coroutine.
+            return await asyncio.wait_for(probe(), PROBE_TIMEOUT)
+
         replies = await asyncio.gather(
-            *(asyncio.wait_for(job, PROBE_TIMEOUT) for *_, job in checks),
+            *(run_probe(probe) for *_, probe in checks),
             return_exceptions=True,
         )
         # An individual transport can cancel its pending request on reconnect.
